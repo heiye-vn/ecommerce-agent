@@ -37,6 +37,7 @@ from app.schemas.agent import (
 )
 from app.services.price_change_preview import parse_price_change_reason, parse_target_price
 from app.services.promotion_preview import (
+    is_cancel_message,
     is_confirm_message,
     parse_terms,
     resolve_start_date_match,
@@ -77,25 +78,81 @@ class QueryContext(TypedDict):
     settings: AppSettings | None
 
 
+QUESTION_OR_RULE_SIGNAL = re.compile(
+    r"(?:[?？]|什么|怎么|为什么|能不能|能否|可以吗|行不行|是否|多少|哪些|"
+    r"规则|制度|政策|规范|手册|异常订单|销量|复盘|周转|日报|看板|查询订单|查看订单)"
+)
+NON_REFUND_DOMAIN_SIGNAL = re.compile(r"(?:促销|打折|调价|改价)")
+NON_PRICE_CHANGE_DOMAIN_SIGNAL = re.compile(r"(?:促销|打折|退款)")
+
+
+def _matches_promotion_follow_up(message: str) -> bool:
+    if QUESTION_OR_RULE_SIGNAL.search(message):
+        return False
+    match, ambiguous = resolve_start_date_match(message, is_follow_up=True)
+    return match is not None or ambiguous
+
+
+def _matches_refund_follow_up(message: str, prior: RefundContext) -> bool:
+    if QUESTION_OR_RULE_SIGNAL.search(message) or NON_REFUND_DOMAIN_SIGNAL.search(message):
+        return False
+    if prior.amount is None:
+        has_amount = parse_refund_amount(message, amount_hint=None, allow_bare_number=True) is not None
+        has_reason = parse_refund_reason(message, reason_hint=None, allow_free_text=False) is not None
+        return has_amount or has_reason
+    if prior.reason is None:
+        return parse_refund_reason(message, reason_hint=None, allow_free_text=True) is not None
+    return False
+
+
+def _matches_price_change_follow_up(message: str, prior: PriceChangeContext) -> bool:
+    if QUESTION_OR_RULE_SIGNAL.search(message) or NON_PRICE_CHANGE_DOMAIN_SIGNAL.search(message):
+        return False
+    if prior.target_price is None:
+        has_price = parse_target_price(message, price_hint=None, allow_bare_number=True) is not None
+        has_reason = parse_price_change_reason(message, reason_hint=None, allow_free_text=False) is not None
+        return has_price or has_reason
+    if prior.reason is None:
+        return parse_price_change_reason(message, reason_hint=None, allow_free_text=True) is not None
+    return False
+
+
 def route_entry(state: QueryState) -> str:
     pending_price_change = state.get("pending_price_change_plan")
     pending_refund = state.get("pending_refund_plan")
     pending_promo = state.get("pending_plan")
+    prior_price_change = state.get("prior_price_change_context")
+    prior_refund = state.get("prior_refund_context")
+    prior_promo = state.get("prior_context")
+    has_active_flow = any(
+        item is not None
+        for item in (
+            pending_price_change,
+            pending_refund,
+            pending_promo,
+            prior_price_change,
+            prior_refund,
+            prior_promo,
+        )
+    )
+    message = state["message"]
+    if has_active_flow and is_cancel_message(message):
+        return "cancel_active_flow"
     if (
         pending_price_change is not None
         or pending_refund is not None
         or pending_promo is not None
-    ) and is_confirm_message(state["message"]):
+    ) and is_confirm_message(message):
         return "confirm_active_plan"
-    has_new_entity = bool(
-        SKU_PATTERN.search(state["message"]) or ORDER_NO_PATTERN.search(state["message"])
-    )
-    if state.get("prior_price_change_context") is not None and not has_new_entity:
-        return "follow_up_price_change"
-    if state.get("prior_refund_context") is not None and not has_new_entity:
-        return "follow_up_refund"
-    if state.get("prior_context") is not None and not has_new_entity:
-        return "follow_up_promotion"
+
+    has_new_entity = bool(SKU_PATTERN.search(message) or ORDER_NO_PATTERN.search(message))
+    if not has_new_entity:
+        if prior_price_change is not None and _matches_price_change_follow_up(message, prior_price_change):
+            return "follow_up_price_change"
+        if prior_refund is not None and _matches_refund_follow_up(message, prior_refund):
+            return "follow_up_refund"
+        if prior_promo is not None and _matches_promotion_follow_up(message):
+            return "follow_up_promotion"
     return "recognize"
 
 
@@ -277,6 +334,18 @@ async def _submit_pending_price_change_plan(
             tool_calls=1,
             price_change_submission=submission,
             pending_price_change_plan=plan,
+        ),
+    }
+
+
+async def cancel_active_flow(state: QueryState, runtime: Runtime[QueryContext]) -> dict[str, object]:
+    """显式取消当前待补充或待确认的操作流程并清空会话槽位上下文。"""
+    return {
+        "task_type": "flow_cancelled",
+        "tool_records": [],
+        "answer": AgentAnswer(
+            kind="clarify",
+            message="已取消当前待补充或待确认的操作流程，您可以直接开始新的查询或业务指令。",
         ),
     }
 
@@ -649,6 +718,7 @@ async def respond(state: QueryState, runtime: Runtime[QueryContext]) -> dict[str
 
 
 builder = StateGraph(QueryState, context_schema=QueryContext)
+builder.add_node("cancel_active_flow", cancel_active_flow)
 builder.add_node("confirm_active_plan", confirm_active_plan)
 builder.add_node("follow_up_promotion", follow_up_promotion)
 builder.add_node("follow_up_refund", follow_up_refund)
@@ -659,6 +729,7 @@ builder.add_conditional_edges(
     START,
     route_entry,
     {
+        "cancel_active_flow": "cancel_active_flow",
         "confirm_active_plan": "confirm_active_plan",
         "follow_up_promotion": "follow_up_promotion",
         "follow_up_refund": "follow_up_refund",
@@ -666,6 +737,7 @@ builder.add_conditional_edges(
         "recognize": "recognize",
     },
 )
+builder.add_edge("cancel_active_flow", END)
 builder.add_edge("confirm_active_plan", END)
 builder.add_edge("follow_up_promotion", END)
 builder.add_edge("follow_up_refund", END)

@@ -1,4 +1,5 @@
 import inspect
+import logging
 from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
 from typing import Any, Literal, cast
@@ -12,15 +13,9 @@ from app.core.clock import DEFAULT_SHOP_TIMEZONE, BusinessClock
 from app.core.errors import AppError
 from app.models import Job, OutboxEvent, PriceChangeRequest, Promotion, Refund, Role, Shop
 from app.schemas.jobs import JobDetail, JobStatus, JobSummary, JobTab, JobType
+from app.services.approval_registry import get_approval_handler
 from app.services.audit import list_resource_audit_logs, write_audit_log
 from app.services.notifications import create_notification, notify_shop_roles
-from app.services.price_changes import execute_approved_price_change
-from app.services.promotions import (
-    activate_scheduled_promotion,
-    complete_active_promotion,
-    schedule_approved_promotion,
-)
-from app.services.refunds import execute_approved_refund
 
 JOB_TYPE_TO_EVENT_TYPE: dict[str, str] = {
     "promotion_schedule": "promotion.schedule.requested",
@@ -33,6 +28,9 @@ JOB_TYPE_TO_EVENT_TYPE: dict[str, str] = {
 
 class TransientJobError(RuntimeError):
     """表示依赖暂时不可用或网络抖动等可安全退避重试的暂态错误。"""
+
+
+logger = logging.getLogger(__name__)
 
 
 FaultInjector = Callable[[Job], Any]
@@ -153,208 +151,6 @@ async def _run_fault_injector(fault_injector: FaultInjector | None, job: Job) ->
         await outcome
 
 
-async def _run_promotion_job(
-    session: AsyncSession,
-    *,
-    job: Job,
-    business_now: datetime,
-) -> tuple[str, str]:
-    promotion = await session.scalar(
-        select(Promotion).where(Promotion.shop_id == job.shop_id, Promotion.id == job.resource_id)
-    )
-    if promotion is None:
-        raise AppError(404, "PROMOTION_NOT_FOUND", "关联促销活动不存在。", detail="Promotion not found")
-
-    actor_id = int(job.payload.get("actor_id") or promotion.created_by)
-    if job.job_type == "promotion_schedule":
-        schedule_status, msg = await schedule_approved_promotion(
-            session,
-            organization_id=job.organization_id,
-            shop_id=job.shop_id,
-            promotion_id=job.resource_id,
-            expected_version=job.resource_version,
-            actor_id=actor_id,
-            business_now=business_now,
-        )
-        if schedule_status == "scheduled":
-            job.status = "succeeded"
-            job.last_error = None
-            await create_notification(
-                session,
-                organization_id=job.organization_id,
-                shop_id=job.shop_id,
-                user_id=promotion.created_by,
-                category="promotion",
-                title=f"促销活动 {promotion.promotion_no} 已成功排期",
-                content=msg,
-                resource_type="promotion",
-                resource_id=promotion.id,
-            )
-        else:
-            job.status = "failed"
-            job.last_error = msg
-            await create_notification(
-                session,
-                organization_id=job.organization_id,
-                shop_id=job.shop_id,
-                user_id=promotion.created_by,
-                category="promotion",
-                title=f"促销活动 {promotion.promotion_no} 复核失败",
-                content=f"{msg} 请前往促销详情修订方案并重新送审。",
-                resource_type="promotion",
-                resource_id=promotion.id,
-            )
-        job.result_json = {"execution_status": schedule_status, "message": msg}
-        job.finished_at = datetime.now(UTC)
-        return schedule_status, msg
-
-    if job.job_type == "promotion_activate":
-        activate_status, msg = await activate_scheduled_promotion(
-            session,
-            organization_id=job.organization_id,
-            shop_id=job.shop_id,
-            promotion_id=job.resource_id,
-            actor_id=actor_id,
-            business_now=business_now,
-        )
-        job.status = "succeeded"
-        job.last_error = None
-        job.result_json = {"execution_status": activate_status, "message": msg}
-        job.finished_at = datetime.now(UTC)
-        return activate_status, msg
-
-    if job.job_type == "promotion_complete":
-        complete_status, msg = await complete_active_promotion(
-            session,
-            organization_id=job.organization_id,
-            shop_id=job.shop_id,
-            promotion_id=job.resource_id,
-            actor_id=actor_id,
-            business_now=business_now,
-        )
-        job.status = "succeeded"
-        job.last_error = None
-        job.result_json = {"execution_status": complete_status, "message": msg}
-        job.finished_at = datetime.now(UTC)
-        return complete_status, msg
-
-    raise AppError(400, "UNSUPPORTED_JOB_TYPE", f"不支持的任务类型 {job.job_type}。")
-
-
-async def _run_refund_job(
-    session: AsyncSession,
-    *,
-    job: Job,
-    business_now: datetime,
-) -> tuple[str, str]:
-    refund = await session.scalar(
-        select(Refund).where(Refund.shop_id == job.shop_id, Refund.id == job.resource_id)
-    )
-    if refund is None:
-        raise AppError(404, "REFUND_NOT_FOUND", "关联退款单不存在。", detail="Refund not found")
-    if job.job_type != "refund_execute":
-        raise AppError(400, "UNSUPPORTED_JOB_TYPE", f"不支持的任务类型 {job.job_type}。")
-
-    actor_id = int(job.payload.get("actor_id") or refund.requester_id)
-    exec_status, msg = await execute_approved_refund(
-        session,
-        organization_id=job.organization_id,
-        shop_id=job.shop_id,
-        refund_id=job.resource_id,
-        actor_id=actor_id,
-        business_now=business_now,
-    )
-    if exec_status == "succeeded":
-        job.status = "succeeded"
-        job.last_error = None
-        await create_notification(
-            session,
-            organization_id=job.organization_id,
-            shop_id=job.shop_id,
-            user_id=refund.requester_id,
-            category="refund",
-            title=f"退款单 {refund.refund_no} 已完成退款",
-            content=msg,
-            resource_type="refund",
-            resource_id=refund.id,
-        )
-    else:
-        job.status = "failed"
-        job.last_error = msg
-        await create_notification(
-            session,
-            organization_id=job.organization_id,
-            shop_id=job.shop_id,
-            user_id=refund.requester_id,
-            category="refund",
-            title=f"退款单 {refund.refund_no} 执行复核失败",
-            content=f"{msg} 请前往退款或订单详情核实最新状态。",
-            resource_type="refund",
-            resource_id=refund.id,
-        )
-    job.result_json = {"execution_status": exec_status, "message": msg}
-    job.finished_at = datetime.now(UTC)
-    return exec_status, msg
-
-
-async def _run_price_change_job(
-    session: AsyncSession,
-    *,
-    job: Job,
-    business_now: datetime,
-) -> tuple[str, str]:
-    req = await session.scalar(
-        select(PriceChangeRequest).where(
-            PriceChangeRequest.shop_id == job.shop_id, PriceChangeRequest.id == job.resource_id
-        )
-    )
-    if req is None:
-        raise AppError(404, "PRICE_CHANGE_NOT_FOUND", "关联调价申请不存在。", detail="Price change not found")
-    if job.job_type != "price_change_execute":
-        raise AppError(400, "UNSUPPORTED_JOB_TYPE", f"不支持的任务类型 {job.job_type}。")
-
-    actor_id = int(job.payload.get("actor_id") or req.requester_id)
-    exec_status, msg = await execute_approved_price_change(
-        session,
-        organization_id=job.organization_id,
-        shop_id=job.shop_id,
-        request_id=job.resource_id,
-        actor_id=actor_id,
-        business_now=business_now,
-    )
-    if exec_status == "succeeded":
-        job.status = "succeeded"
-        job.last_error = None
-        await create_notification(
-            session,
-            organization_id=job.organization_id,
-            shop_id=job.shop_id,
-            user_id=req.requester_id,
-            category="price_change",
-            title=f"调价单 {req.request_no} 已执行生效",
-            content=msg,
-            resource_type="price_change",
-            resource_id=req.id,
-        )
-    else:
-        job.status = "failed"
-        job.last_error = msg
-        await create_notification(
-            session,
-            organization_id=job.organization_id,
-            shop_id=job.shop_id,
-            user_id=req.requester_id,
-            category="price_change",
-            title=f"调价单 {req.request_no} 执行复核失败",
-            content=f"{msg} 请核对当前售价后按最新价格重新发起调价。",
-            resource_type="price_change",
-            resource_id=req.id,
-        )
-    job.result_json = {"execution_status": exec_status, "message": msg}
-    job.finished_at = datetime.now(UTC)
-    return exec_status, msg
-
-
 async def run_loaded_job(
     session: AsyncSession,
     *,
@@ -372,19 +168,33 @@ async def run_loaded_job(
 
     await _run_fault_injector(fault_injector, job)
 
-    if job.resource_type == "promotion":
-        return await _run_promotion_job(session, job=job, business_now=business_now)
-    if job.resource_type == "refund":
-        return await _run_refund_job(session, job=job, business_now=business_now)
-    if job.resource_type == "price_change":
-        return await _run_price_change_job(session, job=job, business_now=business_now)
+    handler = get_approval_handler(job.resource_type)
+    if handler is None:
+        raise AppError(
+            400,
+            "UNSUPPORTED_JOB_RESOURCE",
+            f"暂不支持作业资源类型 {job.resource_type}。",
+            detail="Unsupported job resource type",
+        )
 
-    raise AppError(
-        400,
-        "UNSUPPORTED_JOB_RESOURCE",
-        f"暂不支持作业资源类型 {job.resource_type}。",
-        detail="Unsupported job resource type",
-    )
+    outcome = await handler.execute_job(session, job=job, business_now=business_now)
+    job.status = outcome.job_status
+    job.last_error = None if outcome.job_status == "succeeded" else outcome.message
+    job.result_json = {"execution_status": outcome.execution_status, "message": outcome.message}
+    job.finished_at = datetime.now(UTC)
+    if outcome.notification is not None:
+        await create_notification(
+            session,
+            organization_id=job.organization_id,
+            shop_id=job.shop_id,
+            user_id=outcome.notification.user_id,
+            category=outcome.notification.category,
+            title=outcome.notification.title,
+            content=outcome.notification.content,
+            resource_type=outcome.notification.resource_type,
+            resource_id=outcome.notification.resource_id,
+        )
+    return outcome.execution_status, outcome.message
 
 
 async def execute_job_in_transaction(
@@ -422,7 +232,10 @@ async def record_job_transient_failure(
     error_message: str,
     backoff_base_seconds: int = 5,
 ) -> Literal["retrying", "dead_lettered"]:
-    job = (await session.scalars(select(Job).where(Job.id == job_id).with_for_update())).one()
+    job = await session.scalar(select(Job).where(Job.id == job_id).with_for_update())
+    if job is None:
+        logger.warning("Skipping transient failure recording for missing job_id=%s", job_id)
+        return "dead_lettered"
     if job.status in ("succeeded", "failed"):
         return "dead_lettered" if job.status == "failed" else "retrying"
     if job.status == "dead_lettered":
@@ -431,7 +244,7 @@ async def record_job_transient_failure(
     now = datetime.now(UTC)
     previous_attempts = job.attempts
     job.attempts = previous_attempts + 1
-    job.last_error = error_message
+    job.last_error = error_message[:2000]
 
     if job.attempts < job.max_attempts:
         delay_seconds = backoff_base_seconds * (2 ** (job.attempts - 1))
@@ -466,7 +279,7 @@ async def record_job_transient_failure(
             "job_no": job.job_no,
             "status": "dead_lettered",
             "attempts": job.attempts,
-            "last_error": error_message,
+            "last_error": job.last_error,
         },
         metadata_json={"job_id": job.id, "job_no": job.job_no},
     )
@@ -478,8 +291,65 @@ async def record_job_transient_failure(
         category="job",
         title=f"任务 {job.job_no} 已转入死信队列",
         content=(
-            f"连续自动重试 {job.attempts}/{job.max_attempts} 次均失败（{error_message}），"
+            f"连续自动重试 {job.attempts}/{job.max_attempts} 次均失败（{job.last_error}），"
             "请确认系统依赖恢复后在任务中心人工重试。"
+        ),
+        resource_type="job",
+        resource_id=job.id,
+    )
+    await session.flush()
+    return "dead_lettered"
+
+
+async def record_job_dead_letter(
+    session: AsyncSession,
+    *,
+    job_id: int,
+    error_message: str,
+    classification: str = "non_retryable",
+) -> Literal["dead_lettered", "ignored"]:
+    """将不可自动重试异常（如程序异常、业务断言违例）直接记为死信态并通知排查。"""
+    job = await session.scalar(select(Job).where(Job.id == job_id).with_for_update())
+    if job is None:
+        logger.warning("Skipping dead-letter recording for missing job_id=%s", job_id)
+        return "ignored"
+    if job.status in ("succeeded", "failed", "dead_lettered"):
+        return "dead_lettered"
+
+    now = datetime.now(UTC)
+    previous_attempts = job.attempts
+    job.attempts = previous_attempts + 1
+    job.last_error = error_message[:2000]
+    job.status = "dead_lettered"
+    job.finished_at = now
+    actor_id = int(job.payload.get("actor_id") or job.payload.get("requester_id") or 1)
+    await write_audit_log(
+        session,
+        organization_id=job.organization_id,
+        shop_id=job.shop_id,
+        actor_id=actor_id,
+        action="job.dead_lettered",
+        resource_type=job.resource_type,
+        resource_id=job.resource_id,
+        before_json={"job_no": job.job_no, "attempts": previous_attempts},
+        after_json={
+            "job_no": job.job_no,
+            "status": "dead_lettered",
+            "attempts": job.attempts,
+            "last_error": job.last_error,
+        },
+        metadata_json={"job_id": job.id, "job_no": job.job_no, "classification": classification},
+    )
+    await notify_shop_roles(
+        session,
+        organization_id=job.organization_id,
+        shop_id=job.shop_id,
+        roles=(Role.OPERATOR, Role.ADMIN),
+        category="job",
+        title=f"任务 {job.job_no} 异常转入死信队列",
+        content=(
+            f"执行过程触发不可自动重试异常（{job.last_error}），"
+            "已移入死信队列等待排查与人工处理。"
         ),
         resource_type="job",
         resource_id=job.id,

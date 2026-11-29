@@ -1,6 +1,6 @@
 import asyncio
 from collections.abc import Iterator
-from datetime import date
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
 from uuid import uuid4
@@ -20,7 +20,12 @@ from app.main import app
 from app.models import Job, PriceHistory, Sku
 from app.schemas.price_changes import PriceChangeCreateRequest
 from app.services.jobs import TransientJobError
-from app.services.price_changes import assert_price_change_transition, submit_price_change
+from app.services.price_changes import (
+    assert_price_change_transition,
+    execute_approved_price_change,
+    submit_price_change,
+)
+from app.services.promotions import schedule_approved_promotion
 from app.services.seed import seed_demo_operator
 from app.services.seed_catalog import seed_catalog
 from app.services.seed_stage2 import APPROVER_USERNAME, SECOND_DEMO_SHOP, seed_stage2_sandbox
@@ -160,6 +165,60 @@ async def _drain_price_change_queue(
     return outcomes, dlq_ids
 
 
+async def _drain_all_queues(
+    database_url: str,
+    topo: TopologyConfig,
+    *,
+    business_date: date = date(2026, 11, 21),
+    max_cycles: int = 10,
+) -> tuple[list[str], list[str]]:
+    """同时排干促销队列与调价队列，按事件实际顺序执行。"""
+    engine = create_database_engine(database_url)
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    clock = BusinessClock(business_date)
+    connection = await connect_rabbitmq(_rabbitmq_url())
+    promo_outcomes: list[str] = []
+    price_outcomes: list[str] = []
+    try:
+        async with connection:
+            channel = await connection.channel(publisher_confirms=True)
+            declared = await declare_topology(channel, topo)
+            assert declared.price_change_queue is not None
+            assert declared.price_change_dlq is not None
+            try:
+                for _ in range(max_cycles):
+                    published = await publish_pending_batch(session_factory, declared.exchange)
+                    consumed_any = False
+                    while True:
+                        msg = await declared.queue.get(timeout=1, fail=False)
+                        if msg is None:
+                            break
+                        consumed_any = True
+                        promo_outcomes.append(
+                            await handle_incoming_message(msg, session_factory, clock)
+                        )
+                    while True:
+                        msg = await declared.price_change_queue.get(timeout=1, fail=False)
+                        if msg is None:
+                            break
+                        consumed_any = True
+                        price_outcomes.append(
+                            await handle_incoming_message(msg, session_factory, clock)
+                        )
+                    if published == 0 and not consumed_any:
+                        break
+            finally:
+                await declared.queue.delete(if_unused=False, if_empty=False)
+                await declared.dlq.delete(if_unused=False, if_empty=False)
+                await declared.price_change_queue.delete(if_unused=False, if_empty=False)
+                await declared.price_change_dlq.delete(if_unused=False, if_empty=False)
+                await declared.exchange.delete(if_unused=False)
+                await declared.dlx.delete(if_unused=False)
+    finally:
+        await engine.dispose()
+    return promo_outcomes, price_outcomes
+
+
 def test_price_change_lifecycle_drift_guard_concurrency_and_dlq(
     stage5a_client: TestClient, database_url: str
 ) -> None:
@@ -289,10 +348,11 @@ def test_price_change_lifecycle_drift_guard_concurrency_and_dlq(
     assert histories[0]["reason"] == "调整冬季常规售价"
 
     # 4. 原售价变化复核失败场景（原型 54）：批准后执行前数据库现价已漂移 -> 标记 failed 且不改价、禁止重试
+    # 选用无活跃促销的 SKU-002（现价 ¥79.00，成本 ¥42.00），确保聚焦原价漂移校验
     drift_submit = stage5a_client.post(
         f"/api/shops/{shop_id}/price-changes",
-        headers={**ops_headers, "Idempotency-Key": "prc-drift-sku11"},
-        json={"sku_code": "SKU-011", "new_price": "69.00", "reason": "测试原价变化复核拦截"},
+        headers={**ops_headers, "Idempotency-Key": "prc-drift-sku002"},
+        json={"sku_code": "SKU-002", "new_price": "69.00", "reason": "测试原价变化复核拦截"},
     ).json()
     stage5a_client.post(
         f"/api/shops/{shop_id}/approvals/{drift_submit['approval_id']}/approve",
@@ -300,20 +360,20 @@ def test_price_change_lifecycle_drift_guard_concurrency_and_dlq(
         json={"comment": "批准后模拟原价变化"},
     )
 
-    async def _mutate_sku11_price() -> None:
+    async def _mutate_sku002_price() -> None:
         engine = create_database_engine(database_url)
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         try:
             async with sessions.begin() as session:
                 await session.execute(
                     update(Sku)
-                    .where(Sku.shop_id == shop_id, Sku.sku_code == "SKU-011")
+                    .where(Sku.shop_id == shop_id, Sku.sku_code == "SKU-002")
                     .values(current_price=Decimal("75.00"))
                 )
         finally:
             await engine.dispose()
 
-    asyncio.run(_mutate_sku11_price())
+    asyncio.run(_mutate_sku002_price())
     drift_outcomes, _ = asyncio.run(_drain_price_change_queue(database_url, _isolated_stage5a_topology()))
     assert drift_outcomes == ["failed"]
 
@@ -332,6 +392,188 @@ def test_price_change_lifecycle_drift_guard_concurrency_and_dlq(
     )
     assert bad_retry.status_code == 409
     assert bad_retry.json()["code"] == "JOB_BUSINESS_FAILURE_NOT_RETRYABLE"
+
+    # 4b. 调价与促销互斥（提交拦截 + 审批后排期促销导致执行复核失败 + 并发互斥）
+    # 4b-1: SKU-011 已有生效中促销 PRM-20261119-01，提交调价直接拦截
+    promo_conflict_submit = stage5a_client.post(
+        f"/api/shops/{shop_id}/price-changes",
+        headers={**ops_headers, "Idempotency-Key": "prc-promo-conflict-sku011"},
+        json={"sku_code": "SKU-011", "new_price": "69.00", "reason": "促销期尝试调价拦截"},
+    )
+    assert promo_conflict_submit.status_code == 409
+    assert promo_conflict_submit.json()["code"] == "PRICE_CHANGE_PROMOTION_CONFLICT"
+    assert "PRM-20261119-01" in promo_conflict_submit.json()["message"]
+
+    # 4b-2: SKU-018 调价审批通过后、执行前排期了一档新促销 -> 调价执行前复核失败且不可重试
+    pre_exec_prc = stage5a_client.post(
+        f"/api/shops/{shop_id}/price-changes",
+        headers={**ops_headers, "Idempotency-Key": "prc-before-promo-sku018"},
+        json={"sku_code": "SKU-018", "new_price": "269.00", "reason": "执行前促销介入复核失败测试"},
+    ).json()
+    stage5a_client.post(
+        f"/api/shops/{shop_id}/approvals/{pre_exec_prc['approval_id']}/approve",
+        headers=approver_headers,
+        json={"comment": "批准调价，稍后同 SKU 抢先排期促销"},
+    )
+    competing_promo = stage5a_client.post(
+        f"/api/shops/{shop_id}/promotions",
+        headers={**ops_headers, "Idempotency-Key": "prm-preempt-sku018"},
+        json={
+            "name": "抢先排期拦截调价测试",
+            "sku_code": "SKU-018",
+            "discount": "8.5",
+            "start_date": "2026-12-05",
+            "duration_days": 2,
+        },
+    ).json()
+    stage5a_client.post(
+        f"/api/shops/{shop_id}/approvals/{competing_promo['approval_id']}/approve",
+        headers=approver_headers,
+        json={"comment": "批准促销"},
+    )
+    promo_sched_outcomes, price_after_promo_outcomes = asyncio.run(
+        _drain_all_queues(database_url, _isolated_stage5a_topology())
+    )
+    assert promo_sched_outcomes == ["scheduled"]
+    assert price_after_promo_outcomes == ["failed"]
+
+    pre_exec_prc_detail = stage5a_client.get(
+        f"/api/shops/{shop_id}/price-changes/{pre_exec_prc['request_id']}",
+        headers=ops_headers,
+    ).json()
+    assert pre_exec_prc_detail["status"] == "failed"
+    assert competing_promo["promotion_no"] in pre_exec_prc_detail["failure_reason"]
+    assert Decimal(pre_exec_prc_detail["current_price"]) == Decimal("299.00")
+
+    bad_retry_promo = stage5a_client.post(
+        f"/api/shops/{shop_id}/jobs/{pre_exec_prc_detail['job_id']}/retry",
+        headers=ops_headers,
+    )
+    assert bad_retry_promo.status_code == 409
+    assert bad_retry_promo.json()["code"] == "JOB_BUSINESS_FAILURE_NOT_RETRYABLE"
+
+    # 取消刚才的促销以释放 SKU-018，随后继续并发互斥与 DLQ 测试
+    async def _release_competing_promo() -> None:
+        from app.models import Promotion
+
+        engine = create_database_engine(database_url)
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        try:
+            async with sessions.begin() as session:
+                await session.execute(
+                    update(Promotion)
+                    .where(Promotion.id == competing_promo["promotion_id"])
+                    .values(status="cancelled")
+                )
+        finally:
+            await engine.dispose()
+
+    asyncio.run(_release_competing_promo())
+
+    # 4b-3: asyncio.gather 并发执行同一 SKU 的促销排期与调价 -> 严格 1 个成功、1 个复核失败
+    race_prc = stage5a_client.post(
+        f"/api/shops/{shop_id}/price-changes",
+        headers={**ops_headers, "Idempotency-Key": "prc-race-sku018"},
+        json={"sku_code": "SKU-018", "new_price": "275.00", "reason": "并发互斥验证"},
+    ).json()
+    stage5a_client.post(
+        f"/api/shops/{shop_id}/approvals/{race_prc['approval_id']}/approve",
+        headers=approver_headers,
+        json={"comment": "批准调价待并发执行"},
+    )
+    race_promo = stage5a_client.post(
+        f"/api/shops/{shop_id}/promotions",
+        headers={**ops_headers, "Idempotency-Key": "prm-race-sku018"},
+        json={
+            "name": "并发互斥促销",
+            "sku_code": "SKU-018",
+            "discount": "8.5",
+            "start_date": "2026-12-08",
+            "duration_days": 2,
+        },
+    ).json()
+    stage5a_client.post(
+        f"/api/shops/{shop_id}/approvals/{race_promo['approval_id']}/approve",
+        headers=approver_headers,
+        json={"comment": "批准促销待并发执行"},
+    )
+
+    async def _race_promo_and_price() -> tuple[str, str]:
+        engine = create_database_engine(database_url)
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        biz_now = datetime(2026, 11, 21, 0, 0, tzinfo=UTC)
+        try:
+            async def _exec_promo() -> str:
+                async with sessions.begin() as session:
+                    st, _ = await schedule_approved_promotion(
+                        session,
+                        organization_id=ops["shops"][0]["organization_id"],
+                        shop_id=shop_id,
+                        promotion_id=race_promo["promotion_id"],
+                        expected_version=1,
+                        actor_id=approver["user"]["id"],
+                        business_now=biz_now,
+                    )
+                    return st
+
+            async def _exec_price() -> str:
+                async with sessions.begin() as session:
+                    st, _ = await execute_approved_price_change(
+                        session,
+                        organization_id=ops["shops"][0]["organization_id"],
+                        shop_id=shop_id,
+                        request_id=race_prc["request_id"],
+                        actor_id=approver["user"]["id"],
+                        business_now=biz_now,
+                    )
+                    return st
+
+            return await asyncio.gather(_exec_promo(), _exec_price())
+        finally:
+            await engine.dispose()
+
+    promo_race_st, price_race_st = asyncio.run(_race_promo_and_price())
+    assert {promo_race_st, price_race_st} in ({"scheduled", "failed"}, {"failed", "succeeded"})
+
+    # 清理并发阶段尚未消费的本地出箱与作业/促销状态，确保后续 SKU-018 用例拿到干净上下文
+    async def _cleanup_race_artifacts() -> None:
+        from app.models import OutboxEvent, PriceChangeRequest, Promotion
+
+        engine = create_database_engine(database_url)
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        try:
+            async with sessions.begin() as session:
+                await session.execute(
+                    update(OutboxEvent)
+                    .where(OutboxEvent.status == "pending")
+                    .values(status="published")
+                )
+                await session.execute(
+                    update(Job)
+                    .where(Job.status == "pending")
+                    .values(status="succeeded")
+                )
+                await session.execute(
+                    update(PriceChangeRequest)
+                    .where(PriceChangeRequest.id == race_prc["request_id"])
+                    .values(status="failed")
+                )
+                if promo_race_st == "scheduled":
+                    await session.execute(
+                        update(Promotion)
+                        .where(Promotion.id == race_promo["promotion_id"])
+                        .values(status="cancelled")
+                    )
+                if price_race_st == "succeeded":
+                    await session.execute(
+                        update(Sku)
+                        .where(Sku.shop_id == shop_id, Sku.sku_code == "SKU-018")
+                        .values(current_price=Decimal("299.00"))
+                    )
+        finally:
+            await engine.dispose()
+
+    asyncio.run(_cleanup_race_artifacts())
 
     # 5. asyncio.gather 并发提交同一 SKU + 3次暂态异常入 DLQ 后人工重试最终成功
     async def _concurrent_price_submits() -> tuple[int, int]:

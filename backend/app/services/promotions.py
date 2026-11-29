@@ -139,6 +139,32 @@ async def find_conflicting_promotions(
     return list((await session.scalars(query)).all())
 
 
+async def find_blocking_promotions_for_sku(
+    session: AsyncSession,
+    *,
+    shop_id: int,
+    sku_id: int,
+) -> list[str]:
+    """查询同店同 SKU 当前所有已排期或生效中（scheduled/active）的促销编号。"""
+    query = (
+        select(Promotion.promotion_no)
+        .join(
+            PromotionItem,
+            and_(
+                PromotionItem.shop_id == Promotion.shop_id,
+                PromotionItem.promotion_id == Promotion.id,
+            ),
+        )
+        .where(
+            Promotion.shop_id == shop_id,
+            PromotionItem.sku_id == sku_id,
+            Promotion.status.in_(ACTIVE_CONFLICT_STATUSES),
+        )
+        .order_by(Promotion.starts_at.asc(), Promotion.id.asc())
+    )
+    return list((await session.scalars(query)).all())
+
+
 async def _load_sku_facts(session: AsyncSession, shop_id: int, sku_code: str) -> Any:
     query = (
         select(

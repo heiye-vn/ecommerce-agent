@@ -19,7 +19,7 @@ from app.schemas.price_changes import (
 from app.services.audit import list_resource_audit_logs, write_audit_log
 from app.services.idempotency import claim_idempotency, complete_idempotency
 from app.services.notifications import notify_shop_roles
-from app.services.promotions import next_approval_no
+from app.services.promotions import find_blocking_promotions_for_sku, next_approval_no
 
 IN_FLIGHT_PRICE_CHANGE_STATUSES = ("pending_approval", "approved", "processing")
 
@@ -178,6 +178,18 @@ async def submit_price_change(
             "PRICE_CHANGE_IN_FLIGHT_EXISTS",
             f"{sku.sku_code} 已有在途调价申请 {existing_in_flight.request_no}，请等待处理完成或撤回后再操作。",
             detail=f"In-flight price change {existing_in_flight.request_no} already exists",
+        )
+
+    blocking_promos = await find_blocking_promotions_for_sku(
+        session, shop_id=shop_id, sku_id=sku.id
+    )
+    if blocking_promos:
+        promo_list = "、".join(blocking_promos)
+        raise AppError(
+            409,
+            "PRICE_CHANGE_PROMOTION_CONFLICT",
+            f"{sku.sku_code} 当前存在已排期或生效中的促销活动（{promo_list}），请等待活动结束或取消后再提交调价。",
+            detail=f"SKU {sku.sku_code} has scheduled/active promotions: {', '.join(blocking_promos)}",
         )
 
     request_no = await next_price_change_no(session, shop_id, business_day)
@@ -382,6 +394,7 @@ async def execute_approved_price_change(
         select(Sku).where(Sku.shop_id == shop_id, Sku.id == req.sku_id).with_for_update()
     )
     failure_reason: str | None = None
+    blocking_promos: list[str] = []
     if sku is None:
         failure_reason = "关联商品规格不存在，本次未修改售价。"
     elif sku.status != "active":
@@ -394,10 +407,23 @@ async def execute_approved_price_change(
         failure_reason = (
             f"审批快照的原价为 ¥{req.old_price:.2f}，执行时读到 ¥{sku.current_price:.2f}。本次未修改售价。"
         )
+    else:
+        blocking_promos = await find_blocking_promotions_for_sku(
+            session, shop_id=shop_id, sku_id=sku.id
+        )
+        if blocking_promos:
+            promo_list = "、".join(blocking_promos)
+            failure_reason = (
+                f"执行前复核失败：{sku.sku_code} 已存在排期/生效中的促销活动（{promo_list}），"
+                "为避免折扣基准失真，本次未修改售价。"
+            )
 
     if failure_reason is not None:
         req.status = "failed"
         req.failure_reason = failure_reason
+        metadata: dict[str, object] = {"sku_code": sku.sku_code if sku is not None else None}
+        if blocking_promos:
+            metadata["conflicting_promotions"] = blocking_promos
         await write_audit_log(
             session,
             organization_id=organization_id,
@@ -412,7 +438,7 @@ async def execute_approved_price_change(
                 "failure_reason": failure_reason,
                 "observed_price": str(sku.current_price) if sku is not None else None,
             },
-            metadata_json={"sku_code": sku.sku_code if sku is not None else None},
+            metadata_json=metadata,
         )
         return "failed", failure_reason
 

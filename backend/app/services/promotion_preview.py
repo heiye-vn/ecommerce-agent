@@ -38,13 +38,22 @@ DATE_MENTION = re.compile(rf"(?<![0-9]){START_DATE}")
 # 排除“最近 7 天销量”这类查数时间窗口，避免误识别为促销持续天数
 SALES_WINDOW = re.compile(r"(?:最近|近)\s*[0-9一二三四五六七八九十]+\s*天")
 CONFIRM_PHRASE = re.compile(
-    r"^(?:好的[，,]?\s*)?(?:我)?(?:确认|同意)(?:刚才的|上面的|这个|当前|该)?(?:促销|退款)?"
-    r"(?:方案|申请|预览)?(?:并)?(?:提交(?:促销|退款)?(?:审批)?)?[。！!]?$"
+    r"^(?:好的[，,]?\s*)?(?:我)?(?:确认|同意)(?:刚才的|上面的|这个|当前|该)?(?:促销|退款|调价)?"
+    r"(?:方案|申请|预览)?(?:并)?(?:提交(?:促销|退款|调价)?(?:审批)?)?[。！!]?$"
+)
+CANCEL_FLOW_PHRASE = re.compile(
+    r"^(?:好的[，,]?\s*)?(?:算了|取消|不要了|不用了|先不做了|不做了|退出|放弃|重置|重新开始|换个问题|换个话题)"
+    r"(?:[，,、\s]+(?:先不做了|不做了|取消|不要了|不用了|换个问题|换个话题))?"
+    r"(?:刚才的|当前|这个|上面的)?(?:促销|退款|调价)?(?:方案|申请|流程|操作)?[吧了呀啊呢。！!]*$"
 )
 
 
 def is_confirm_message(message: str) -> bool:
     return CONFIRM_PHRASE.fullmatch(message.strip()) is not None
+
+
+def is_cancel_message(message: str) -> bool:
+    return CANCEL_FLOW_PHRASE.fullmatch(message.strip()) is not None
 
 
 def build_plan_key(shop_id: int, sku_code: str, discount: Decimal, start_day: date, duration_days: int) -> str:

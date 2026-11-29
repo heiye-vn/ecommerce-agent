@@ -9,6 +9,7 @@ import pytest
 from alembic.config import Config
 from fastapi.testclient import TestClient
 from sqlalchemy import func, select, update
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import async_sessionmaker
 from testcontainers.community.postgres import PostgresContainer
 
@@ -518,3 +519,97 @@ def test_scheduler_activates_completes_and_recovers_missed_windows(
             await engine.dispose()
 
     assert asyncio.run(pending_outbox_count()) == 0
+
+
+def test_consumer_classifies_db_transient_and_non_retryable_errors_to_dlq(
+    stage3_client: TestClient, database_url: str
+) -> None:
+    """验证 P0-1：DB 暂态错误按 3 次退避进 DLQ；不可重试异常第 1 次即写 dead_lettered 并拒收进 DLQ。"""
+    ops = _login(stage3_client, "ops.demo")
+    approver = _login(stage3_client, APPROVER_USERNAME)
+    shop_id = next(s["id"] for s in ops["shops"] if s["name"] == "轻食旗舰店")
+    ops_headers = {"Authorization": f"Bearer {ops['access_token']}"}
+    approver_headers = {"Authorization": f"Bearer {approver['access_token']}"}
+
+    # 1. SQLAlchemy OperationalError -> 视为暂态异常，自动重试 3 次后进入 DLQ
+    promo_db = stage3_client.post(
+        f"/api/shops/{shop_id}/promotions",
+        json={
+            "name": "DB连接抖动分类测试",
+            "sku_code": "SKU-001",
+            "discount": "8",
+            "start_date": "2026-11-22",
+            "duration_days": 2,
+        },
+        headers=ops_headers,
+    ).json()
+    approved_db = stage3_client.post(
+        f"/api/shops/{shop_id}/approvals/{promo_db['approval_id']}/approve",
+        json={"comment": "批准"},
+        headers=approver_headers,
+    ).json()
+
+    def _inject_operational_error(_job: Job) -> None:
+        raise OperationalError("SELECT 1", {}, RuntimeError("connection reset by peer"))
+
+    outcomes_db, dlq_db = asyncio.run(
+        _drain_outbox_and_consume(
+            database_url,
+            _isolated_topology(),
+            fault_injector=_inject_operational_error,
+            backoff_base_seconds=0,
+        )
+    )
+    assert outcomes_db == ["retrying", "retrying", "dead_lettered"]
+    assert len(dlq_db) == 1
+
+    db_job = stage3_client.get(
+        f"/api/shops/{shop_id}/jobs/{approved_db['job_id']}", headers=ops_headers
+    ).json()
+    assert db_job["status"] == "dead_lettered"
+    assert db_job["attempts"] == 3
+    assert "OperationalError" in (db_job["last_error"] or "")
+
+    # 2. 不可重试程序异常（如 RuntimeError）-> 不重投、不崩进程，直接记 dead_lettered 进 DLQ
+    promo_fatal = stage3_client.post(
+        f"/api/shops/{shop_id}/promotions",
+        json={
+            "name": "不可重试异常进死信测试",
+            "sku_code": "SKU-001",
+            "discount": "8",
+            "start_date": "2026-11-25",
+            "duration_days": 2,
+        },
+        headers=ops_headers,
+    ).json()
+    approved_fatal = stage3_client.post(
+        f"/api/shops/{shop_id}/approvals/{promo_fatal['approval_id']}/approve",
+        json={"comment": "批准"},
+        headers=approver_headers,
+    ).json()
+
+    def _inject_non_retryable(_job: Job) -> None:
+        raise RuntimeError("unexpected serializer failure")
+
+    outcomes_fatal, dlq_fatal = asyncio.run(
+        _drain_outbox_and_consume(
+            database_url,
+            _isolated_topology(),
+            fault_injector=_inject_non_retryable,
+            backoff_base_seconds=0,
+        )
+    )
+    assert outcomes_fatal == ["dead_lettered"]
+    assert len(dlq_fatal) == 1
+
+    fatal_job = stage3_client.get(
+        f"/api/shops/{shop_id}/jobs/{approved_fatal['job_id']}", headers=ops_headers
+    ).json()
+    assert fatal_job["status"] == "dead_lettered"
+    assert fatal_job["attempts"] == 1
+    assert "RuntimeError: unexpected serializer failure" in (fatal_job["last_error"] or "")
+
+    fatal_promo = stage3_client.get(
+        f"/api/shops/{shop_id}/promotions/{promo_fatal['promotion_id']}", headers=ops_headers
+    ).json()
+    assert any(log["action"] == "job.dead_lettered" for log in fatal_promo["audit_logs"])

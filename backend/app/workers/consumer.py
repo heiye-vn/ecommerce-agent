@@ -3,9 +3,11 @@ import inspect
 import json
 import logging
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Literal
 
 from aio_pika.abc import AbstractIncomingMessage, AbstractQueue
+from sqlalchemy.exc import DBAPIError, InterfaceError, OperationalError
+from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.clock import BusinessClock
@@ -15,6 +17,7 @@ from app.services.jobs import (
     FaultInjector,
     TransientJobError,
     execute_job_in_transaction,
+    record_job_dead_letter,
     record_job_transient_failure,
 )
 from app.workers.topology import TopologyConfig, connect_rabbitmq, declare_topology
@@ -22,6 +25,33 @@ from app.workers.topology import TopologyConfig, connect_rabbitmq, declare_topol
 logger = logging.getLogger(__name__)
 
 AfterCommitHook = Callable[[AbstractIncomingMessage], Any]
+
+
+def classify_job_error(exc: Exception) -> Literal["transient", "non_retryable"]:
+    """区分数据库/网络暂态错误（走退避重试）与不可恢复异常（直接进 DLQ）。"""
+    if isinstance(
+        exc,
+        (
+            TransientJobError,
+            OperationalError,
+            InterfaceError,
+            SQLAlchemyTimeoutError,
+            TimeoutError,
+            ConnectionError,
+            OSError,
+        ),
+    ):
+        return "transient"
+    if isinstance(exc, DBAPIError) and exc.connection_invalidated:
+        return "transient"
+    return "non_retryable"
+
+
+def _format_error_message(exc: Exception) -> str:
+    if isinstance(exc, TransientJobError):
+        return str(exc) or type(exc).__name__
+    detail = str(exc).strip()
+    return f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
 
 
 async def handle_incoming_message(
@@ -49,17 +79,56 @@ async def handle_incoming_message(
                 clock=clock,
                 fault_injector=fault_injector,
             )
-    except TransientJobError as exc:
-        async with session_factory.begin() as failure_session:
-            outcome = await record_job_transient_failure(
-                failure_session,
-                job_id=job_id,
-                error_message=str(exc) or type(exc).__name__,
-                backoff_base_seconds=backoff_base_seconds,
+    except Exception as exc:
+        error_text = _format_error_message(exc)
+        if classify_job_error(exc) == "transient":
+            logger.warning(
+                "Transient job error encountered: job_id=%s error=%s",
+                job_id,
+                error_text,
             )
-        if outcome == "retrying":
-            await message.ack()
-            return "retrying"
+            try:
+                async with session_factory.begin() as failure_session:
+                    outcome = await record_job_transient_failure(
+                        failure_session,
+                        job_id=job_id,
+                        error_message=error_text,
+                        backoff_base_seconds=backoff_base_seconds,
+                    )
+            except Exception:
+                logger.exception(
+                    "Failed to persist transient failure; requeuing message_id=%s job_id=%s",
+                    message.message_id,
+                    job_id,
+                )
+                await message.nack(requeue=True)
+                return "requeued"
+
+            if outcome == "retrying":
+                await message.ack()
+                return "retrying"
+            await message.reject(requeue=False)
+            return "dead_lettered"
+
+        logger.exception(
+            "Non-retryable job error, routing to DLQ: job_id=%s error=%s",
+            job_id,
+            error_text,
+        )
+        try:
+            async with session_factory.begin() as failure_session:
+                await record_job_dead_letter(
+                    failure_session,
+                    job_id=job_id,
+                    error_message=error_text,
+                    classification="non_retryable",
+                )
+        except Exception:
+            logger.exception(
+                "Failed to persist dead-letter state before rejecting message_id=%s job_id=%s",
+                message.message_id,
+                job_id,
+            )
         await message.reject(requeue=False)
         return "dead_lettered"
 
@@ -71,6 +140,34 @@ async def handle_incoming_message(
 
     await message.ack()
     return status
+
+
+async def consume_queue(
+    queue: AbstractQueue,
+    session_factory: async_sessionmaker[AsyncSession],
+    clock: BusinessClock,
+) -> None:
+    """消费单个队列并隔离单条消息的意外异常，避免单条毒消息击穿消费协程。"""
+    async with queue.iterator() as queue_iter:
+        async for incoming in queue_iter:
+            try:
+                await handle_incoming_message(incoming, session_factory, clock)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception(
+                    "Unhandled error while consuming queue=%s message_id=%s",
+                    queue.name,
+                    incoming.message_id,
+                )
+                try:
+                    await incoming.reject(requeue=False)
+                except Exception:
+                    logger.exception(
+                        "Failed to reject poisoned message: queue=%s message_id=%s",
+                        queue.name,
+                        incoming.message_id,
+                    )
 
 
 async def run_consumer(prefetch_count: int = 10) -> None:
@@ -91,12 +188,7 @@ async def run_consumer(prefetch_count: int = 10) -> None:
                 queues.append(topology.price_change_queue)
             logger.info("Consumer worker started: queues=%s", [q.name for q in queues])
 
-            async def _consume(queue: AbstractQueue) -> None:
-                async with queue.iterator() as queue_iter:
-                    async for incoming in queue_iter:
-                        await handle_incoming_message(incoming, session_factory, clock)
-
-            await asyncio.gather(*(_consume(queue) for queue in queues))
+            await asyncio.gather(*(consume_queue(queue, session_factory, clock) for queue in queues))
     finally:
         await engine.dispose()
 

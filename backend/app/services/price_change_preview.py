@@ -13,6 +13,7 @@ from app.schemas.agent import (
     PriceChangePreview,
 )
 from app.services.price_changes import IN_FLIGHT_PRICE_CHANGE_STATUSES
+from app.services.promotions import find_blocking_promotions_for_sku
 
 AMBIGUOUS_PRICE = re.compile(r"[0-9.]+\s*(?:到|至|或|[~～–—-])\s*[0-9.]+")
 TARGET_PRICE_MARKER = re.compile(
@@ -181,6 +182,27 @@ async def preview_price_change(
 
     if sku.status != "active":
         block = f"SKU {sku.sku_code} 当前状态为 {sku.status}（非在售），无法生成调价方案。"
+        return AgentAnswer(
+            kind="price_change_blocked",
+            message=block,
+            price_change=_build_preview(
+                proposed=target_price or sku.current_price,
+                proposed_reason=reason or "待核对",
+                eligible=False,
+                block_reason=block,
+                plan_key=None,
+            ),
+        )
+
+    blocking_promos = await find_blocking_promotions_for_sku(
+        session, shop_id=shop_id, sku_id=sku.id
+    )
+    if blocking_promos:
+        promo_list = "、".join(blocking_promos)
+        block = (
+            f"{sku.sku_code} 当前存在已排期或生效中的促销活动（{promo_list}），"
+            "为避免活动折扣基准失真，暂不允许调价，请等待活动结束或取消后再试。"
+        )
         return AgentAnswer(
             kind="price_change_blocked",
             message=block,
