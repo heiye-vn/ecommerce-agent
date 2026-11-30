@@ -118,7 +118,7 @@
 }
 
 .navGroupLabel {
-  margin: 12px 14px 6px;
+  margin: 10px 14px 4px;
   color: #71717a;
   font-size: 12px;
   font-weight: 500;
@@ -139,8 +139,8 @@
 .navigation {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  padding: 20px 14px 18px;
+  gap: 2px;
+  padding: 16px 14px 14px;
   background: #ffffff;
   border-right: 1px solid #e4e4e7;
 }
@@ -150,7 +150,7 @@
   align-items: center;
   gap: 8px;
   width: 100%;
-  height: 38px;
+  height: 36px;
   padding: 0 14px;
   box-sizing: border-box;
   color: #52525b;
@@ -160,6 +160,48 @@
   border: 1px solid transparent;
   border-radius: 9999px;
   transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.sandboxStatusCard {
+  margin-top: auto;
+  padding: 10px 12px;
+  background: #fbfbf5;
+  border: 1px solid #e4e4e7;
+  border-radius: 12px;
+}
+
+.sandboxCardTitle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #000000;
+}
+
+.sandboxDot {
+  width: 7px;
+  height: 7px;
+  border-radius: 9999px;
+  background: #16a34a;
+  box-shadow: 0 0 0 3px #d4f9e0;
+}
+
+.sandboxMetaRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #71717a;
+}
+
+.sandboxMetaRow strong {
+  color: #18181b;
+  font-weight: 550;
+  font-variant-numeric: tabular-nums;
 }
 
 .navigationLink:hover {

@@ -9,24 +9,33 @@ import { login, logout, refreshSession, type LoginValues, type Session, type Sho
 import AgentPage from "./pages/agent"
 import AnalyticsPage from "./pages/analytics"
 import ApprovalsPage from "./pages/approvals"
+import AuditPage from "./pages/audit"
 import CatalogPage from "./pages/catalog"
 import KnowledgePage from "./pages/knowledge"
 import LoginPage from "./pages/login"
 import NotificationsPage from "./pages/notifications"
 import OrdersPage from "./pages/orders"
+import PermissionsPage from "./pages/permissions"
 import PromotionsPage from "./pages/promotions"
+import SandboxPage from "./pages/sandbox"
 import TasksPage from "./pages/tasks"
 
 function WorkspaceLayout({
   shop,
   shops,
   userName,
+  isOrgAdmin,
+  sandboxMode,
+  businessDate,
   onSelectShop,
   onLogout,
 }: {
   shop: ShopAccess
   shops: ShopAccess[]
   userName: string
+  isOrgAdmin: boolean
+  sandboxMode: boolean
+  businessDate?: string | null
   onSelectShop: (shopId: number) => void
   onLogout: () => Promise<void>
 }) {
@@ -71,10 +80,14 @@ function WorkspaceLayout({
   return (
     <App
       shopName={shop.name}
+      shopTimezone={shop.timezone}
       userName={userName}
       shops={shops}
       activeShopId={shop.id}
       unreadCount={unreadCount}
+      isOrgAdmin={isOrgAdmin}
+      sandboxMode={sandboxMode}
+      businessDate={businessDate}
       onSelectShop={onSelectShop}
       onLogout={onLogout}
     >
@@ -114,15 +127,21 @@ function AuthRoutes() {
   if (session === undefined) return <Spin fullscreen tip="正在检查登录状态" />
   const shops = session?.shops ?? []
   const shop = shops.find(item => item.id === activeShopId) ?? shops[0]
+  const isOrgAdmin = Boolean(session?.is_org_admin)
+  const sandboxMode = session?.sandbox_mode ?? true
+  const businessDate = session?.business_date ?? "2026-11-21"
   const loginRedirect = <Navigate to="/login" state={{ from: `${location.pathname}${location.search}${location.hash}` }} replace />
-  const shopRead = session && shop ? {
-    shopId: shop.id,
+  const apiAuth = session ? {
     accessToken: session.access_token,
     onSessionRenewed: setSession,
     onSignIn: () => {
       setSession(null)
       setActiveShopId(null)
     },
+  } : null
+  const shopRead = session && shop && apiAuth ? {
+    shopId: shop.id,
+    ...apiAuth,
   } : null
 
   return (
@@ -135,7 +154,18 @@ function AuthRoutes() {
       />
       <Route
         element={shop && shopRead && session
-          ? <WorkspaceLayout shop={shop} shops={shops} userName={session.user.name} onSelectShop={setActiveShopId} onLogout={handleLogout} />
+          ? (
+            <WorkspaceLayout
+              shop={shop}
+              shops={shops}
+              userName={session.user.name}
+              isOrgAdmin={isOrgAdmin}
+              sandboxMode={sandboxMode}
+              businessDate={businessDate}
+              onSelectShop={setActiveShopId}
+              onLogout={handleLogout}
+            />
+          )
           : loginRedirect}
       >
         <Route
@@ -226,6 +256,33 @@ function AuthRoutes() {
           path="/knowledge"
           element={shop && shopRead
             ? <KnowledgePage shopName={shop.name} shopRoles={shop.roles} {...shopRead} />
+            : null}
+        />
+        <Route
+          path="/permissions"
+          element={apiAuth
+            ? <PermissionsPage isOrgAdmin={isOrgAdmin} {...apiAuth} />
+            : null}
+        />
+        <Route
+          path="/audit"
+          element={shop && shopRead
+            ? <AuditPage shopName={shop.name} {...shopRead} />
+            : null}
+        />
+        <Route
+          path="/sandbox"
+          element={apiAuth
+            ? (
+              <SandboxPage
+                isOrgAdmin={isOrgAdmin}
+                sandboxMode={sandboxMode}
+                onBusinessDateChanged={nextDate =>
+                  setSession(prev => (prev ? { ...prev, business_date: nextDate } : prev))
+                }
+                {...apiAuth}
+              />
+            )
             : null}
         />
       </Route>

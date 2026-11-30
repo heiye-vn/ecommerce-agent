@@ -1,14 +1,17 @@
 import { App as AntApp, Button, Select, Space, Typography } from "antd"
 import {
   AppstoreOutlined,
+  AuditOutlined,
   BellOutlined,
   BookOutlined,
+  ExperimentOutlined,
   FileSearchOutlined,
   LineChartOutlined,
   SafetyCertificateOutlined,
   ScheduleOutlined,
   ShoppingCartOutlined,
   TagOutlined,
+  TeamOutlined,
 } from "@ant-design/icons"
 import { useState, type ReactNode } from "react"
 import { NavLink } from "react-router-dom"
@@ -16,7 +19,7 @@ import { NavLink } from "react-router-dom"
 import type { ShopAccess } from "./auth"
 import styles from "./App.module.css"
 
-const navigationItems = [
+const baseNavigationItems = [
   { key: "agent", label: "Agent 对话", to: "/", group: "工作台" },
   { key: "catalog", label: "商品运营", to: "/catalog", group: "业务" },
   { key: "promotions", label: "促销管理", to: "/promotions", group: "业务" },
@@ -25,14 +28,20 @@ const navigationItems = [
   { key: "approvals", label: "审批中心", to: "/approvals", group: "系统管理" },
   { key: "tasks", label: "任务中心", to: "/tasks", group: "系统管理" },
   { key: "knowledge", label: "知识库管理", to: "/knowledge", group: "系统管理" },
+  { key: "permissions", label: "用户与店铺权限", to: "/permissions", group: "系统管理" },
+  { key: "audit", label: "审计与调用记录", to: "/audit", group: "系统管理" },
 ]
 
 type AppProps = {
   shopName: string
+  shopTimezone?: string
   userName?: string
   shops?: ShopAccess[]
   activeShopId?: number
   unreadCount?: number
+  isOrgAdmin?: boolean
+  sandboxMode?: boolean
+  businessDate?: string | null
   onSelectShop?: (shopId: number) => void
   onLogout: () => Promise<void>
   children?: ReactNode
@@ -40,16 +49,25 @@ type AppProps = {
 
 export default function App({
   shopName,
+  shopTimezone = "Asia/Shanghai",
   userName,
   shops,
   activeShopId,
   unreadCount = 0,
+  isOrgAdmin = false,
+  sandboxMode = true,
+  businessDate,
   onSelectShop,
   onLogout,
   children,
 }: AppProps) {
   const { message } = AntApp.useApp()
   const [signingOut, setSigningOut] = useState(false)
+
+  const navigationItems =
+    sandboxMode && isOrgAdmin
+      ? [...baseNavigationItems, { key: "sandbox", label: "沙箱管理", to: "/sandbox", group: "系统管理" }]
+      : baseNavigationItems
 
   async function handleLogout() {
     setSigningOut(true)
@@ -72,6 +90,9 @@ export default function App({
     if (key === "approvals") return <SafetyCertificateOutlined />
     if (key === "tasks") return <ScheduleOutlined />
     if (key === "knowledge") return <BookOutlined />
+    if (key === "permissions") return <TeamOutlined />
+    if (key === "audit") return <AuditOutlined />
+    if (key === "sandbox") return <ExperimentOutlined />
     return <LineChartOutlined />
   }
 
@@ -127,6 +148,22 @@ export default function App({
               </div>
             )
           })}
+          {sandboxMode !== false && (
+            <aside className={styles.sandboxStatusCard} aria-label="本地业务沙箱状态">
+              <div className={styles.sandboxCardTitle}>
+                <span className={styles.sandboxDot} aria-hidden="true" />
+                <span>本地业务沙箱</span>
+              </div>
+              <div className={styles.sandboxMetaRow}>
+                <span>业务日期</span>
+                <strong>{businessDate ?? "2026-11-21"}</strong>
+              </div>
+              <div className={styles.sandboxMetaRow}>
+                <span>店铺时区</span>
+                <strong>{shopTimezone}</strong>
+              </div>
+            </aside>
+          )}
         </nav>
         {children ?? <main className={styles.workspace}>
           <p className={styles.eyebrow}>可控执行型电商运营 Agent</p>
