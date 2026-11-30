@@ -1,3 +1,13 @@
+x-backend-env: &backend-env
+  DATABASE_URL: postgresql+asyncpg://commerce_agent:commerce_agent@postgres:5432/commerce_agent
+  REDIS_URL: redis://redis:6379/0
+  RABBITMQ_URL: amqp://commerce_agent:commerce_agent@rabbitmq:5672/
+  ASYNC_EXECUTION_MODE: outbox
+  SANDBOX_MODE: ${SANDBOX_MODE:-true}
+  SANDBOX_BUSINESS_DATE: ${SANDBOX_BUSINESS_DATE:-2026-11-21}
+  AUTH_JWT_SECRET: ${AUTH_JWT_SECRET:-local-docker-compose-demo-secret-key-at-least-32-bytes}
+  AUTH_COOKIE_SECURE: ${AUTH_COOKIE_SECURE:-false}
+
 services:
   postgres:
     image: pgvector/pgvector:pg16
@@ -41,6 +51,101 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+
+  migrate:
+    build:
+      context: ./backend
+    profiles: ["full"]
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      <<: *backend-env
+    command: ["sh", "-c", "uv run --no-sync alembic upgrade head && uv run --no-sync python -m scripts.seed_all"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  backend-api:
+    build:
+      context: ./backend
+    profiles: ["full"]
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      <<: *backend-env
+    ports:
+      - "7620:7620"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:7620/api/health/ready', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  worker-outbox:
+    build:
+      context: ./backend
+    profiles: ["full"]
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      <<: *backend-env
+    command: ["uv", "run", "--no-sync", "python", "-m", "app.workers.outbox_publisher"]
+    depends_on:
+      backend-api:
+        condition: service_healthy
+    restart: unless-stopped
+
+  worker-consumer:
+    build:
+      context: ./backend
+    profiles: ["full"]
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      <<: *backend-env
+    command: ["uv", "run", "--no-sync", "python", "-m", "app.workers.consumer"]
+    depends_on:
+      backend-api:
+        condition: service_healthy
+    restart: unless-stopped
+
+  worker-scheduler:
+    build:
+      context: ./backend
+    profiles: ["full"]
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      <<: *backend-env
+    command: ["uv", "run", "--no-sync", "python", "-m", "app.workers.scheduler"]
+    depends_on:
+      backend-api:
+        condition: service_healthy
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ./frontend
+    profiles: ["full"]
+    ports:
+      - "7630:80"
+    depends_on:
+      backend-api:
+        condition: service_healthy
+    restart: unless-stopped
 
 volumes:
   postgres-data:
