@@ -1,7 +1,7 @@
 import { QueryClient, useQuery } from "@tanstack/react-query"
 
-import type { ShopReadProps } from "../auth"
-import { fetchShopJson } from "./client"
+import type { ApiAuthProps, ShopReadProps } from "../auth"
+import { fetchApiJson, fetchShopJson } from "./client"
 
 export type CatalogSku = {
   sku_code: string
@@ -981,4 +981,279 @@ export function searchKnowledgeRequest(
   payload: { query: string; top_n?: number },
 ) {
   return fetchShopJson<KnowledgeSearchResponse>("knowledge/search", auth, { payload })
+}
+
+export type AuditRecordItem = {
+  id: number
+  action: string
+  resource_type: string
+  resource_id: number
+  actor_id: number
+  actor_name: string
+  shop_id: number
+  shop_name: string
+  trace_id?: string | null
+  before_json?: Record<string, unknown> | null
+  after_json?: Record<string, unknown> | null
+  metadata_json?: Record<string, unknown> | null
+  created_at: string
+}
+
+export type AuditListResponse = {
+  items: AuditRecordItem[]
+  total: number
+}
+
+export type AgentToolCallTraceItem = {
+  id: number
+  tool_name: string
+  status: string
+  duration_ms?: number | null
+  error?: string | null
+  response_summary?: Record<string, unknown> | null
+  created_at: string
+}
+
+export type AgentTaskTraceItem = {
+  task_id: number
+  session_id: number
+  task_no: string
+  task_type: string
+  status: string
+  actor_id: number
+  actor_name: string
+  llm_provider?: string | null
+  model_name?: string | null
+  trace_id?: string | null
+  user_message: string
+  total_duration_ms: number
+  tool_calls: AgentToolCallTraceItem[]
+  created_at: string
+}
+
+export type AgentTraceListResponse = {
+  items: AgentTaskTraceItem[]
+  total: number
+}
+
+export function useShopAuditLogs(
+  auth: ShopReadProps,
+  filters: { action?: string; keyword?: string; traceId?: string; businessDate?: string },
+  enabled = true,
+) {
+  const params = new URLSearchParams()
+  if (filters.action?.trim()) params.set("action", filters.action.trim())
+  if (filters.keyword?.trim()) params.set("keyword", filters.keyword.trim())
+  if (filters.traceId?.trim()) params.set("trace_id", filters.traceId.trim())
+  if (filters.businessDate?.trim()) params.set("business_date", filters.businessDate.trim())
+  const path = params.toString() ? `audit-logs?${params.toString()}` : "audit-logs"
+  return useQuery({
+    queryKey: ["shop", auth.shopId, "audit-logs", filters],
+    queryFn: ({ signal }) => fetchShopJson<AuditListResponse>(path, auth, { signal }),
+    enabled,
+  })
+}
+
+export function useShopAgentTraces(
+  auth: ShopReadProps,
+  filters: { taskType?: string; status?: string; traceId?: string; keyword?: string },
+  enabled = true,
+) {
+  const params = new URLSearchParams()
+  if (filters.taskType?.trim()) params.set("task_type", filters.taskType.trim())
+  if (filters.status?.trim()) params.set("status", filters.status.trim())
+  if (filters.traceId?.trim()) params.set("trace_id", filters.traceId.trim())
+  if (filters.keyword?.trim()) params.set("keyword", filters.keyword.trim())
+  const path = params.toString() ? `agent/traces?${params.toString()}` : "agent/traces"
+  return useQuery({
+    queryKey: ["shop", auth.shopId, "agent", "traces", filters],
+    queryFn: ({ signal }) => fetchShopJson<AgentTraceListResponse>(path, auth, { signal }),
+    enabled,
+  })
+}
+
+export type OrgRole = "admin" | "operator" | "approver"
+
+export type MemberScopeItem = {
+  shop_id?: number | null
+  shop_name: string
+  role: OrgRole
+}
+
+export type OrgMemberItem = {
+  user_id: number
+  username: string
+  name: string
+  status: string
+  primary_role: OrgRole
+  role_label: string
+  scope_type: "org" | "shops"
+  scope_summary: string
+  shop_ids: number[]
+  scopes: MemberScopeItem[]
+  capabilities: string[]
+  data_boundary: string
+  forbidden_actions: string[]
+}
+
+export type OrgMemberListResponse = {
+  organization_id: number
+  organization_name: string
+  items: OrgMemberItem[]
+}
+
+export type OrgShopOverviewItem = {
+  id: number
+  name: string
+  platform: string
+  timezone: string
+  status: string
+  member_count: number
+  sku_count: number
+}
+
+export type OrgShopListResponse = {
+  organization_id: number
+  organization_name: string
+  items: OrgShopOverviewItem[]
+}
+
+export function useOrgMembers(
+  auth: ApiAuthProps,
+  filters: { keyword?: string; role?: string; shopId?: number },
+  enabled: boolean,
+) {
+  const params = new URLSearchParams()
+  if (filters.keyword?.trim()) params.set("keyword", filters.keyword.trim())
+  if (filters.role && filters.role !== "all") params.set("role", filters.role)
+  if (filters.shopId) params.set("shop_id", String(filters.shopId))
+  const path = params.toString() ? `org/members?${params.toString()}` : "org/members"
+  return useQuery({
+    queryKey: ["org", "members", filters],
+    queryFn: ({ signal }) => fetchApiJson<OrgMemberListResponse>(path, auth, { signal }),
+    enabled,
+  })
+}
+
+export function useOrgShops(auth: ApiAuthProps, enabled: boolean) {
+  return useQuery({
+    queryKey: ["org", "shops"],
+    queryFn: ({ signal }) => fetchApiJson<OrgShopListResponse>("org/shops", auth, { signal }),
+    enabled,
+  })
+}
+
+export function createOrgMemberRequest(
+  auth: ApiAuthProps,
+  payload: {
+    username: string
+    name: string
+    password: string
+    role: OrgRole
+    scope_type: "org" | "shops"
+    shop_ids: number[]
+  },
+) {
+  return fetchApiJson<OrgMemberItem>("org/members", auth, { method: "POST", payload })
+}
+
+export function updateOrgMemberRequest(
+  auth: ApiAuthProps,
+  userId: number,
+  payload: {
+    name?: string
+    status?: "active" | "disabled"
+    role?: OrgRole
+    scope_type?: "org" | "shops"
+    shop_ids?: number[]
+  },
+) {
+  return fetchApiJson<OrgMemberItem>(`org/members/${userId}`, auth, { method: "PATCH", payload })
+}
+
+export type FaultScenario =
+  | "worker_transient_error"
+  | "worker_non_retryable_error"
+  | "rerank_timeout"
+
+export type SandboxFaultRuleItem = {
+  id: number
+  shop_id?: number | null
+  scenario: FaultScenario
+  target_job_no?: string | null
+  target_resource_type?: string | null
+  remaining_hits: number
+  enabled: boolean
+  created_at: string
+  updated_at: string
+}
+
+export type SandboxOperationLogItem = {
+  id: number
+  action: string
+  actor_name: string
+  summary: string
+  trace_id?: string | null
+  created_at: string
+}
+
+export type SandboxStatusResponse = {
+  sandbox_mode: boolean
+  environment_label: string
+  business_date: string
+  default_business_date: string
+  timezone: string
+  stats: {
+    shops: number
+    skus: number
+    orders: number
+    promotions: number
+    approvals: number
+    jobs: number
+    knowledge_docs: number
+  }
+  fault_rules: SandboxFaultRuleItem[]
+  recent_operations: SandboxOperationLogItem[]
+}
+
+export type SandboxSeedResponse = {
+  status: SandboxStatusResponse
+  seeded: Record<string, unknown>
+  message: string
+}
+
+export function useSandboxStatus(auth: ApiAuthProps, enabled: boolean) {
+  return useQuery({
+    queryKey: ["sandbox", "status"],
+    queryFn: ({ signal }) => fetchApiJson<SandboxStatusResponse>("sandbox/status", auth, { signal }),
+    enabled,
+  })
+}
+
+export function triggerSandboxSeedRequest(auth: ApiAuthProps) {
+  return fetchApiJson<SandboxSeedResponse>("sandbox/seed", auth, { method: "POST", payload: {} })
+}
+
+export function updateSandboxClockRequest(
+  auth: ApiAuthProps,
+  payload: { action: "set" | "advance" | "reset"; business_date?: string; advance_days?: number },
+) {
+  return fetchApiJson<SandboxStatusResponse>("sandbox/clock", auth, { method: "POST", payload })
+}
+
+export function createSandboxFaultRequest(
+  auth: ApiAuthProps,
+  payload: {
+    scenario: FaultScenario
+    shop_id?: number
+    target_job_no?: string
+    target_resource_type?: string
+    remaining_hits: number
+  },
+) {
+  return fetchApiJson<SandboxFaultRuleItem>("sandbox/faults", auth, { method: "POST", payload })
+}
+
+export function disableSandboxFaultRequest(auth: ApiAuthProps, ruleId: number) {
+  return fetchApiJson<SandboxFaultRuleItem>(`sandbox/faults/${ruleId}`, auth, { method: "DELETE" })
 }

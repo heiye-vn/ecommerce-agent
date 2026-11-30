@@ -515,3 +515,87 @@
   line-height: 1.55;
   overflow-wrap: anywhere;
 }
+
+.streamReply {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.streamBanner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid #e4e4e7;
+  border-radius: 10px;
+  background: #fbfbf5;
+  font-size: 13px;
+  color: #52525b;
+}
+
+.streamBanner strong {
+  display: block;
+  color: #000;
+  font-size: 13px;
+}
+
+.stepContent {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.stepContent small {
+  color: #71717a;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.researchSection {
+  margin-bottom: 12px;
+}
+
+.researchSection h4,
+.researchAdvice h4 {
+  margin: 0 0 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #164b36;
+}
+
+.researchAdvice {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #d4f9e0;
+  margin-bottom: 10px;
+}
+
+.researchList {
+  margin: 0;
+  padding-inline-start: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  color: #000;
+  font-size: 14px;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+}
+
+.tracePills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.traceTag {
+  padding: 3px 10px;
+  border: 1px solid #e4e4e7;
+  border-radius: 9999px;
+  background: #fbfbf5;
+  color: #52525b;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}

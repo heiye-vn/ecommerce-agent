@@ -4,7 +4,7 @@ import { Alert, App as AntApp, Button, Input, Spin } from "antd"
 import { useEffect, useRef, useState, type FormEvent } from "react"
 import { Link, useSearchParams } from "react-router-dom"
 
-import { ApiError, fetchShopJson } from "../../api/client"
+import { ApiError, streamShopAgentQuery, type AgentStreamStep } from "../../api/client"
 import {
   cancelPriceChangeRequest,
   cancelPromotionRequest,
@@ -114,9 +114,29 @@ type KnowledgeQaResult = {
   isolation_notice: string
 }
 
+type ResearchToolTraceItem = {
+  tool_name: string
+  label: string
+  summary: string
+  duration_ms: number
+  status: "succeeded" | "failed"
+}
+
+type AnalyticsResearchReport = {
+  headline: string
+  facts: string[]
+  suggestions: string[]
+  methodology: string
+  data_window?: string | null
+  tools_used: string[]
+  tool_traces: ResearchToolTraceItem[]
+  isolation_notice: string
+}
+
 type Answer = {
   kind:
     | "sales"
+    | "analytics_report"
     | "clarify"
     | "unsupported"
     | "not_found"
@@ -139,6 +159,7 @@ type Answer = {
   task_id?: number | null
   tool_calls: number
   sales: Sales | null
+  analytics_report?: AnalyticsResearchReport | null
   promotion?: Promotion | null
   submission?: PromotionSubmitResponse | null
   price_change?: PriceChangePreview | null
@@ -152,6 +173,7 @@ type Answer = {
 type Failure = { kind: "expired" | "denied" | "unavailable"; message?: string }
 type Turn = { question: string; answer: Answer | null }
 const example = "查一下 SKU-001 最近 7 天销量"
+const researchExample = "帮我盘一下库存周转慢的商品，顺便看看这周哪些 SKU 卖得最好"
 const promotionExample = "帮我看看 SKU-001 最近 7 天销量，如果库存充足，就创建一个 8 折、持续 3 天的促销。"
 const priceChangeExample = "把 SKU-001 常规售价调到 189 元，原因调整冬季常规售价"
 const orderDiagExample = "帮我看下有哪些异常订单需要处理"
@@ -186,9 +208,32 @@ export default function AgentPage({ shopName, ...props }: ShopReadProps & { shop
   const [actionError, setActionError] = useState<string | null>(null)
   const [failure, setFailure] = useState<Failure | null>(null)
   const [pending, setPending] = useState(false)
+  const [streamSteps, setStreamSteps] = useState<AgentStreamStep[]>([])
+  const [streamText, setStreamText] = useState("")
+  const [stoppedByUser, setStoppedByUser] = useState(false)
   const active = useRef<AbortController | null>(null)
 
   useEffect(() => () => active.current?.abort(), [])
+
+  function upsertStreamStep(nextStep: AgentStreamStep) {
+    setStreamSteps(prev => {
+      const keyOf = (s: AgentStreamStep) => `${s.step}:${s.tool_name ?? ""}`
+      const targetKey = keyOf(nextStep)
+      const idx = prev.findIndex(item => keyOf(item) === targetKey)
+      if (idx === -1) return [...prev, nextStep]
+      const updated = [...prev]
+      updated[idx] = nextStep
+      return updated
+    })
+  }
+
+  function handleStopGeneration() {
+    if (!active.current) return
+    active.current.abort()
+    active.current = null
+    setPending(false)
+    setStoppedByUser(true)
+  }
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -199,15 +244,20 @@ export default function AgentPage({ shopName, ...props }: ShopReadProps & { shop
     setPending(true)
     setFailure(null)
     setActionError(null)
+    setStoppedByUser(false)
+    setStreamText("")
+    setStreamSteps([])
     if (awaitingFollowUp !== "promotion") setPromotionStart(null)
     setTurn({ question, answer: null })
     try {
-      const answer = await fetchShopJson<Answer>("agent/query", props, {
+      const answer = await streamShopAgentQuery<Answer>(props, {
         signal: controller.signal,
         payload: {
           message: question,
           ...(sessionId !== null && { session_id: sessionId }),
         },
+        onStep: upsertStreamStep,
+        onDelta: chunk => setStreamText(prev => prev + chunk),
       })
       if (controller.signal.aborted) return
       const completed = { question, answer }
@@ -425,6 +475,9 @@ export default function AgentPage({ shopName, ...props }: ShopReadProps & { shop
   }
 
   function reset() {
+    active.current?.abort()
+    active.current = null
+    setPending(false)
     setTurn(null)
     setPromotionStart(null)
     setSessionId(null)
@@ -434,6 +487,9 @@ export default function AgentPage({ shopName, ...props }: ShopReadProps & { shop
     setRefundSubmission(null)
     setPriceSubmission(null)
     setSelectedCitationIdx(0)
+    setStreamSteps([])
+    setStreamText("")
+    setStoppedByUser(false)
     setActionError(null)
     setMessage("")
     setFailure(null)
@@ -446,6 +502,7 @@ export default function AgentPage({ shopName, ...props }: ShopReadProps & { shop
   const pricePreview = answer?.price_change ?? null
   const orderResult = answer?.order_result ?? null
   const knowledgeResult = answer?.knowledge ?? null
+  const researchReport = answer?.analytics_report ?? null
   const citations = knowledgeResult?.citations ?? []
   const selectedCitation = citations[selectedCitationIdx] ?? citations[0] ?? null
   const awaitingDate = answer?.kind === "promotion_clarify"
@@ -493,23 +550,29 @@ export default function AgentPage({ shopName, ...props }: ShopReadProps & { shop
           ? `${pricePreview.sku_code} 调价方案`
           : refundPreview
             ? `${refundPreview.order_no} 退款方案`
-            : orderResult
-              ? "订单售后与异常排查"
-              : knowledgeResult && turn
-                ? (turn.question.length > 22 ? `${turn.question.slice(0, 22)}…` : turn.question)
-                : promotion
-                  ? `${promotion.sku_code} 促销方案`
-                  : sales
-                    ? `查询 ${sales.sku_code} 近 7 天销量`
-                    : "查数、促销、调价、售后与规则问答"
+            : researchReport
+              ? researchReport.headline
+              : orderResult
+                ? "订单售后与异常排查"
+                : knowledgeResult && turn
+                  ? (turn.question.length > 22 ? `${turn.question.slice(0, 22)}…` : turn.question)
+                  : promotion
+                    ? `${promotion.sku_code} 促销方案`
+                    : sales
+                      ? `查询 ${sales.sku_code} 近 7 天销量`
+                      : "查数、促销、调价、售后与规则问答"
 
-  const headerBadge = submission || refundSubmission || priceSubmission
-    ? "待人工审批"
-    : promotion || refundPreview || pricePreview
-      ? "方案生成"
-      : knowledgeResult
-        ? "知识库只读问答"
-        : "只读查询"
+  const headerBadge = pending
+    ? "流式回答中"
+    : submission || refundSubmission || priceSubmission
+      ? "待人工审批"
+      : promotion || refundPreview || pricePreview
+        ? "方案生成"
+        : researchReport
+          ? "多步只读分析"
+          : knowledgeResult
+            ? "知识库只读问答"
+            : "只读查询"
 
   return <main className={styles.page}>
     <nav className={styles.breadcrumb} aria-label="面包屑"><span>运营工作台</span><span aria-hidden="true">/</span><strong aria-current="page">Agent 对话</strong></nav>
@@ -540,6 +603,7 @@ export default function AgentPage({ shopName, ...props }: ShopReadProps & { shop
             <p>输入商品 SKU、订单号、运营规则问题或售后需求，或从下面的示例开始。</p>
             <div className={styles.examples}>
               <Button onClick={() => setMessage(example)}>{example}</Button>
+              <Button onClick={() => setMessage(researchExample)}>试用周转与热销分析</Button>
               <Button onClick={() => setMessage(promotionExample)}>试用促销方案预览</Button>
               <Button onClick={() => setMessage(priceChangeExample)}>试用商品调价方案</Button>
               <Button onClick={() => setMessage(orderDiagExample)}>查询异常订单</Button>
@@ -552,7 +616,32 @@ export default function AgentPage({ shopName, ...props }: ShopReadProps & { shop
             <p className={styles.earlierReply}>{promotionStart.answer?.message}</p>
           </>}
           {turn && <p className={styles.bubble}>{turn.question}</p>}
-          {pending && <div className={styles.pending} role="status"><Spin size="small" /> 正在查询当前店铺…</div>}
+          {pending && (
+            <div className={styles.streamReply} role="status">
+              <div className={styles.reply}>
+                <span className={styles.agentIcon} aria-hidden="true"><ThunderboltOutlined /></span>
+                <div>
+                  <span>运营 Agent</span>
+                  <p>{streamText || "已确认店铺与请求，正在按口径调用只读工具分析…"}</p>
+                </div>
+              </div>
+              <div className={styles.streamBanner}>
+                <Spin size="small" />
+                <div>
+                  <strong>正在生成回答</strong>
+                  <span>最终数值以查询结果为准；当前尚无完整结果。</span>
+                </div>
+              </div>
+            </div>
+          )}
+          {stoppedByUser && !pending && !answer && (
+            <Alert
+              type="info"
+              showIcon
+              message="已停止当前回答生成"
+              description="当前未产生写操作，您可以修改问题后重新发送。"
+            />
+          )}
           {failure?.kind === "expired" && <Alert type="warning" showIcon message="登录状态已失效"
             action={<Button onClick={props.onSignIn}>重新登录</Button>} />}
           {failure?.kind === "denied" && <Alert type="warning" showIcon message="没有权限查询当前店铺"
@@ -821,6 +910,51 @@ export default function AgentPage({ shopName, ...props }: ShopReadProps & { shop
             <p className={styles.readOnly}><CheckOutlined aria-hidden="true" /> 仅查询销量；未创建促销、审批单或执行任务。</p>
           </>}
 
+          {answer?.kind === "analytics_report" && researchReport && (
+            <>
+              <section className={styles.result} aria-labelledby="research-report-heading">
+                <div className={styles.resultHeader}>
+                  <h3 id="research-report-heading">{researchReport.headline}</h3>
+                  {researchReport.data_window && (
+                    <span className={styles.pill}>{researchReport.data_window}</span>
+                  )}
+                </div>
+                <div className={styles.previewBody}>
+                  <div className={styles.researchSection}>
+                    <h4>数据库事实</h4>
+                    <ul className={styles.researchList}>
+                      {researchReport.facts.map((fact, idx) => (
+                        <li key={idx}>{fact}</li>
+                      ))}
+                    </ul>
+                  </div>
+                  {researchReport.suggestions.length > 0 && (
+                    <div className={styles.researchAdvice}>
+                      <h4>运营建议（非自动执行）</h4>
+                      <ul className={styles.researchList}>
+                        {researchReport.suggestions.map((item, idx) => (
+                          <li key={idx}>{item}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                  {researchReport.tool_traces.length > 0 && (
+                    <div className={styles.tracePills}>
+                      {researchReport.tool_traces.map((trace, idx) => (
+                        <span key={`${trace.tool_name}-${idx}`} className={styles.traceTag}>
+                          {trace.label} · {trace.duration_ms} ms
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </section>
+              <p className={styles.readOnly}>
+                <CheckOutlined aria-hidden="true" /> {researchReport.isolation_notice}
+              </p>
+            </>
+          )}
+
           {answer?.kind === "knowledge_qa" && knowledgeResult && (
             <>
               <section className={styles.result} aria-labelledby="citations-heading">
@@ -864,27 +998,63 @@ export default function AgentPage({ shopName, ...props }: ShopReadProps & { shop
           <Input
             aria-label="输入查数问题"
             placeholder={
-              awaitingFollowUp === "promotion"
-                ? "输入活动开始日期…"
-                : awaitingFollowUp === "refund"
-                  ? "补充退款金额与原因…"
-                  : awaitingFollowUp === "price_change"
-                    ? "补充目标售价与调价原因…"
-                    : canConfirmPreview || canConfirmRefund || canConfirmPrice
-                      ? "输入“确认刚才的方案”提交审批，或继续提问…"
-                      : "询查销量、促销、调价、退款，或规则制度…"
+              pending
+                ? "等待当前回答完成…"
+                : awaitingFollowUp === "promotion"
+                  ? "输入活动开始日期…"
+                  : awaitingFollowUp === "refund"
+                    ? "补充退款金额与原因…"
+                    : awaitingFollowUp === "price_change"
+                      ? "补充目标售价与调价原因…"
+                      : canConfirmPreview || canConfirmRefund || canConfirmPrice
+                        ? "输入“确认刚才的方案”提交审批，或继续提问…"
+                        : "询查销量、经营周转、促销、调价、退款或规则…"
             }
             maxLength={500}
             value={message}
             disabled={pending}
             onChange={event => setMessage(event.target.value)}
           />
-          <Button type="primary" htmlType="submit" icon={<ArrowUpOutlined aria-hidden="true" />} loading={pending}
-            disabled={!message.trim()} aria-label="发送">发送</Button>
+          {pending ? (
+            <Button onClick={handleStopGeneration} aria-label="停止生成">停止生成</Button>
+          ) : (
+            <Button type="primary" htmlType="submit" icon={<ArrowUpOutlined aria-hidden="true" />}
+              disabled={!message.trim()} aria-label="发送">发送</Button>
+          )}
         </form>
       </section>
 
       <div className={styles.sideColumn}>
+        {(pending || streamSteps.length > 0) && (
+          <section className={styles.progressCard} aria-labelledby="stream-progress-heading">
+            <header className={styles.panelHeader}>
+              <h2 id="stream-progress-heading">只读查询进度</h2>
+              <span className={styles.pill}>{pending ? "查询中" : `共 ${streamSteps.length} 步`}</span>
+            </header>
+            <ol className={styles.progressSteps}>
+              {(streamSteps.length > 0
+                ? streamSteps
+                : [{ step: "context", title: "确认店铺与请求", detail: shopName, status: "running" as const }]
+              ).map((item, idx) => {
+                const done = item.status === "done"
+                const current = item.status === "running"
+                return (
+                  <li
+                    key={`${item.step}-${item.tool_name ?? idx}`}
+                    className={`${styles.progressStep} ${done ? styles.stepDone : current ? styles.stepCurrent : ""}`}
+                  >
+                    <span className={styles.progressDot}>{done ? "✓" : idx + 1}</span>
+                    <div className={styles.stepContent}>
+                      <span>{item.title}</span>
+                      {item.detail && <small>{item.detail}</small>}
+                    </div>
+                  </li>
+                )
+              })}
+            </ol>
+          </section>
+        )}
+
         {knowledgeResult ? (
           <aside className={styles.facts} aria-labelledby="knowledge-citation-preview">
             <header className={styles.panelHeader}>
@@ -1010,6 +1180,19 @@ export default function AgentPage({ shopName, ...props }: ShopReadProps & { shop
               <>
                 <div><dt>命中订单数</dt><dd>{orderResult.items.length} 笔</dd></div>
                 <div><dt>查询工具</dt><dd>{answer?.tool_calls ? `订单只读诊断工具 · 仅调用 ${answer.tool_calls} 次` : "尚未完成查询"}</dd></div>
+              </>
+            ) : researchReport ? (
+              <>
+                <div><dt>分析窗口</dt><dd>{researchReport.data_window ?? "本店当前窗口"}</dd></div>
+                <div><dt>统计口径</dt><dd>{researchReport.methodology}</dd></div>
+                <div>
+                  <dt>多步只读工具</dt>
+                  <dd>
+                    {researchReport.tool_traces.length > 0
+                      ? researchReport.tool_traces.map(t => `${t.label}（${t.duration_ms} ms）`).join(" → ")
+                      : `已调用 ${answer?.tool_calls ?? 0} 次`}
+                  </dd>
+                </div>
               </>
             ) : (
               <>

@@ -15,6 +15,9 @@ export type Session = {
   access_token: string
   user: { id: number; username: string; name: string }
   shops: ShopAccess[]
+  is_org_admin?: boolean
+  sandbox_mode?: boolean
+  business_date?: string | null
 }
 
 async function postAuth(action: "login" | "refresh", credentials?: LoginValues) {
@@ -56,18 +59,58 @@ export type ShopReadProps = {
   onSignIn: () => void
 }
 
+export type ApiAuthProps = {
+  accessToken: string
+  onSessionRenewed: (session: Session) => void
+  onSignIn: () => void
+}
+
+export async function readApi(
+  path: string,
+  { accessToken, onSessionRenewed }: ApiAuthProps,
+  options?: {
+    method?: "GET" | "POST" | "PATCH" | "DELETE"
+    payload?: object
+    signal?: AbortSignal
+  },
+): Promise<Response | undefined> {
+  const normalizedPath = path.replace(/^\/+/, "")
+  const method = options?.method ?? (options?.payload ? "POST" : "GET")
+  const request = (token: string) => {
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${token}`,
+      ...(options?.payload && { "Content-Type": "application/json" }),
+    }
+    return fetch(`/api/${normalizedPath}`, {
+      method,
+      ...(options?.payload && { body: JSON.stringify(options.payload) }),
+      headers,
+      signal: options?.signal,
+    })
+  }
+  const response = await request(accessToken)
+  if (options?.signal?.aborted) return
+  if (response.status !== 401) return response
+  const renewed = await refreshSession()
+  if (options?.signal?.aborted) return
+  if (!renewed) return response
+  onSessionRenewed(renewed)
+  return request(renewed.access_token)
+}
+
 export async function readShop(
   resource: string,
   { shopId, accessToken, onSessionRenewed }: ShopReadProps,
   signal?: AbortSignal,
   payload?: object,
-  options?: { idempotencyKey?: string },
+  options?: { idempotencyKey?: string; accept?: string },
 ): Promise<Response | undefined> {
   const request = (token: string) => {
     const headers: Record<string, string> = {
       Authorization: `Bearer ${token}`,
       ...(payload && { "Content-Type": "application/json" }),
       ...(options?.idempotencyKey && { "Idempotency-Key": options.idempotencyKey }),
+      ...(options?.accept && { Accept: options.accept }),
     }
     return fetch(`/api/shops/${shopId}/${resource}`, {
       ...(payload && { method: "POST", body: JSON.stringify(payload) }),

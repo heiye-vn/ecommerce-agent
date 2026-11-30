@@ -46,9 +46,9 @@ it("renders the authorized shop query result and its database evidence", async (
   expect(await screen.findByText("120 件", { exact: true })).toBeInTheDocument()
   expect(screen.getByRole("complementary", { name: "数据库事实" })).toHaveTextContent("2026-11-14 00:00（含）至 2026-11-21 00:00（不含）")
   expect(screen.getByText("销量查询 · 仅调用 1 次")).toBeInTheDocument()
-  expect(request).toHaveBeenNthCalledWith(2, "/api/shops/19/agent/query", expect.objectContaining({
+  expect(request).toHaveBeenNthCalledWith(2, "/api/shops/19/agent/query/stream", expect.objectContaining({
     method: "POST", body: JSON.stringify({ message }),
-    headers: { Authorization: "Bearer agent-test-token", "Content-Type": "application/json" },
+    headers: { Accept: "text/event-stream, application/json", Authorization: "Bearer agent-test-token", "Content-Type": "application/json" },
   }))
 })
 
@@ -98,7 +98,7 @@ it("uses server session_id across follow-up turns and displays below-cost risk w
   expect(await screen.findByText("¥99.50", { exact: true })).toBeInTheDocument()
   expect(screen.getByText(/2026-11-25 00:00（不含）/)).toBeInTheDocument()
   expect(screen.getByText(/成本 ¥119.00/)).toBeInTheDocument()
-  expect(request).toHaveBeenNthCalledWith(3, "/api/shops/19/agent/query", expect.objectContaining({
+  expect(request).toHaveBeenNthCalledWith(3, "/api/shops/19/agent/query/stream", expect.objectContaining({
     body: JSON.stringify({ message: "11 月 22 日开始", session_id: 55 }),
   }))
 
@@ -138,7 +138,7 @@ it("switches active shop from the top banner and warns on cross-shop session con
 
   await sendQuestion("继续刚才的方案")
   expect(await screen.findByText(/该会话属于另一家店铺/)).toBeInTheDocument()
-  expect(request).toHaveBeenNthCalledWith(3, "/api/shops/27/agent/query", expect.objectContaining({
+  expect(request).toHaveBeenNthCalledWith(3, "/api/shops/27/agent/query/stream", expect.objectContaining({
     body: JSON.stringify({ message: "继续刚才的方案", session_id: 77 }),
   }))
 })
