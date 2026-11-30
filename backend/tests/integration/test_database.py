@@ -71,6 +71,8 @@ def test_initial_migration_can_be_rolled_back_and_reapplied(
         "knowledge_documents",
         "outbox_events",
         "notifications",
+        "sandbox_runtime_state",
+        "sandbox_fault_rules",
     }
     command.downgrade(migrated_database, "base")
     assert expected_tables.isdisjoint(asyncio.run(table_names(database_url)))

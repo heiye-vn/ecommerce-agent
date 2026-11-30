@@ -8,6 +8,7 @@ from app.models.price_change import PriceChangeRequest
 from app.models.promotion import Approval, Promotion, PromotionItem
 from app.models.refund import Refund
 from app.models.reliability import AuditLog, Job, Notification, OperationRequest, OutboxEvent
+from app.models.sandbox import SandboxFaultRule, SandboxRuntimeState
 
 __all__ = [
     "AgentMessage",
@@ -37,6 +38,8 @@ __all__ = [
     "PromotionItem",
     "Refund",
     "Role",
+    "SandboxFaultRule",
+    "SandboxRuntimeState",
     "Shop",
     "Sku",
     "User",

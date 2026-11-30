@@ -61,6 +61,9 @@ class AppSettings:
     dashscope_embedding_dimensions: int = DEFAULT_DASHSCOPE_EMBEDDING_DIMENSIONS
     dashscope_rerank_model: str = DEFAULT_DASHSCOPE_RERANK_MODEL
     dashscope_rerank_url: str = DEFAULT_DASHSCOPE_RERANK_URL
+    sandbox_mode: bool = True
+    otel_exporter_otlp_endpoint: str | None = None
+    langsmith_tracing: bool = False
 
     @classmethod
     def load(cls) -> "AppSettings":
@@ -103,6 +106,12 @@ class AppSettings:
             int(raw_dim) if raw_dim.isdigit() and int(raw_dim) > 0 else DEFAULT_DASHSCOPE_EMBEDDING_DIMENSIONS
         )
 
+        raw_sandbox = (get("SANDBOX_MODE") or "true").strip().lower()
+        sandbox_mode = raw_sandbox not in {"false", "0", "no", "off"}
+        raw_langsmith = (get("LANGSMITH_TRACING") or "false").strip().lower()
+        langsmith_tracing = raw_langsmith in {"true", "1", "yes", "on"}
+        otel_endpoint = (get("OTEL_EXPORTER_OTLP_ENDPOINT") or "").strip() or None
+
         return cls(
             database_url=get("DATABASE_URL"),
             redis_url=get("REDIS_URL"),
@@ -119,6 +128,9 @@ class AppSettings:
             dashscope_embedding_dimensions=embedding_dimensions,
             dashscope_rerank_model=(get("DASHSCOPE_RERANK_MODEL") or DEFAULT_DASHSCOPE_RERANK_MODEL).strip(),
             dashscope_rerank_url=(get("DASHSCOPE_RERANK_URL") or DEFAULT_DASHSCOPE_RERANK_URL).strip(),
+            sandbox_mode=sandbox_mode,
+            otel_exporter_otlp_endpoint=otel_endpoint,
+            langsmith_tracing=langsmith_tracing,
         )
 
     def require_database_url(self) -> str:

@@ -64,6 +64,7 @@ class AuditLog(Base):
             name="fk_audit_logs_shop_organization",
         ),
         Index("ix_audit_logs_shop_resource", "shop_id", "resource_type", "resource_id", "created_at"),
+        Index("ix_audit_logs_trace_id", "trace_id"),
     )
 
     organization_id: Mapped[int] = mapped_column(ForeignKey("organizations.id"))
@@ -72,6 +73,7 @@ class AuditLog(Base):
     action: Mapped[str] = mapped_column(String(64))
     resource_type: Mapped[str] = mapped_column(String(40))
     resource_id: Mapped[int]
+    trace_id: Mapped[str | None] = mapped_column(String(64))
     before_json: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     after_json: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     metadata_json: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
@@ -89,6 +91,7 @@ class Job(Base):
         UniqueConstraint("organization_id", "job_type", "idempotency_key", name="uq_jobs_idempotency"),
         Index("ix_jobs_shop_status_updated", "shop_id", "status", "updated_at"),
         Index("ix_jobs_resource", "shop_id", "resource_type", "resource_id"),
+        Index("ix_jobs_trace_id", "trace_id"),
         CheckConstraint(
             "status IN ('pending', 'running', 'succeeded', 'retrying', 'failed', 'dead_lettered')",
             name="ck_jobs_status",
@@ -113,6 +116,7 @@ class Job(Base):
     resource_id: Mapped[int]
     resource_version: Mapped[int] = mapped_column(Integer, server_default="1")
     idempotency_key: Mapped[str] = mapped_column(String(128))
+    trace_id: Mapped[str | None] = mapped_column(String(64))
     payload: Mapped[dict[str, Any]] = mapped_column(JSONB)
     result_json: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     attempts: Mapped[int] = mapped_column(Integer, server_default="0")

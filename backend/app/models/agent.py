@@ -40,6 +40,7 @@ class AgentTask(Base):
     __tablename__ = "agent_tasks"
     __table_args__ = (
         Index("ix_agent_tasks_session_created", "session_id", "created_at"),
+        Index("ix_agent_tasks_trace_id", "trace_id"),
     )
 
     session_id: Mapped[int] = mapped_column(ForeignKey("agent_sessions.id", ondelete="CASCADE"))
@@ -47,6 +48,7 @@ class AgentTask(Base):
     status: Mapped[str] = mapped_column(String(32))
     llm_provider: Mapped[str | None] = mapped_column(String(32))
     model_name: Mapped[str | None] = mapped_column(String(120))
+    trace_id: Mapped[str | None] = mapped_column(String(64))
     input_json: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     plan_json: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
 
