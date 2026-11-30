@@ -169,6 +169,28 @@ class KnowledgeQaResult(BaseModel):
     isolation_notice: str = "本回答仅解释运营规则，未查询商品实时价格，未提交审批或变更数据。"
 
 
+class ResearchToolTraceItem(BaseModel):
+    tool_name: str
+    label: str
+    summary: str
+    duration_ms: int = 0
+    status: Literal["succeeded", "failed"] = "succeeded"
+
+
+class AnalyticsResearchReport(BaseModel):
+    headline: str
+    facts: list[str] = Field(default_factory=list)
+    suggestions: list[str] = Field(default_factory=list)
+    methodology: str
+    data_window: str | None = None
+    tools_used: list[str] = Field(default_factory=list)
+    tool_traces: list[ResearchToolTraceItem] = Field(default_factory=list)
+    isolation_notice: str = (
+        "本分析仅基于本店只读数据库查询结果，严格区分数据事实与运营建议，"
+        "未修改任何价格、库存、订单或提交审批。"
+    )
+
+
 class AgentQuery(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
 
@@ -181,6 +203,7 @@ class QueryIntent(BaseModel):
 
     kind: Literal[
         "sales",
+        "analytics_research",
         "promotion",
         "price_change",
         "order_query",
@@ -205,6 +228,7 @@ class QueryIntent(BaseModel):
 class AgentAnswer(BaseModel):
     kind: Literal[
         "sales",
+        "analytics_report",
         "clarify",
         "unsupported",
         "not_found",
@@ -228,6 +252,7 @@ class AgentAnswer(BaseModel):
     task_id: int | None = None
     tool_calls: int = Field(default=0, ge=0)
     sales: SkuSales | None = None
+    analytics_report: AnalyticsResearchReport | None = None
     promotion: PromotionPreview | None = None
     promotion_context: PromotionContext | None = None
     pending_plan: PendingPromotionPlan | None = None

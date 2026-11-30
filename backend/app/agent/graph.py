@@ -1,6 +1,7 @@
+import inspect
 import re
 from datetime import date
-from typing import NotRequired, TypedDict
+from typing import Any, NotRequired, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
@@ -9,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.agent.llm_gateway import classify as _gateway_classify
 from app.agent.llm_gateway import classify_with_metadata
 from app.agent.llm_gateway import synthesize_knowledge_answer as _gateway_synthesize_knowledge_answer
+from app.agent.research import StepCallback, run_readonly_research
 from app.agent.tools import (
     ToolCallRecord,
     preview_price_change_tool,
@@ -76,11 +78,22 @@ class QueryContext(TypedDict):
     business_day: date
     session_factory: async_sessionmaker[AsyncSession]
     settings: AppSettings | None
+    on_step: NotRequired[StepCallback | None]
+
+
+async def _emit_step(ctx: QueryContext, payload: dict[str, Any]) -> None:
+    callback = ctx.get("on_step")
+    if callback is None:
+        return
+    outcome = callback(payload)
+    if inspect.isawaitable(outcome):
+        await outcome
 
 
 QUESTION_OR_RULE_SIGNAL = re.compile(
     r"(?:[?？]|什么|怎么|为什么|能不能|能否|可以吗|行不行|是否|多少|哪些|"
-    r"规则|制度|政策|规范|手册|异常订单|销量|复盘|周转|日报|看板|查询订单|查看订单)"
+    r"规则|制度|政策|规范|手册|异常订单|销量|复盘|周转|日报|看板|查询订单|查看订单|"
+    r"清仓|滞销|活动效果|卖得最好|排行|经营|概览)"
 )
 NON_REFUND_DOMAIN_SIGNAL = re.compile(r"(?:促销|打折|调价|改价)")
 NON_PRICE_CHANGE_DOMAIN_SIGNAL = re.compile(r"(?:促销|打折|退款)")
@@ -451,10 +464,32 @@ async def follow_up_price_change(state: QueryState, runtime: Runtime[QueryContex
 
 
 async def recognize(state: QueryState, runtime: Runtime[QueryContext]) -> dict[str, object]:
+    await _emit_step(
+        runtime.context,
+        {"step": "recognize", "title": "识别运营意图与约束", "status": "running"},
+    )
     if classify is not _gateway_classify:
         intent = await classify(state["message"])
+        await _emit_step(
+            runtime.context,
+            {
+                "step": "recognize",
+                "title": "识别运营意图与约束",
+                "detail": intent.kind,
+                "status": "done",
+            },
+        )
         return {"intent": intent, "llm_provider": "stub", "model_name": "stub"}
     result = await classify_with_metadata(state["message"], settings=runtime.context["settings"])
+    await _emit_step(
+        runtime.context,
+        {
+            "step": "recognize",
+            "title": "识别运营意图与约束",
+            "detail": result.intent.kind,
+            "status": "done",
+        },
+    )
     return {
         "intent": result.intent,
         "llm_provider": result.llm_provider,
@@ -566,6 +601,10 @@ async def respond(state: QueryState, runtime: Runtime[QueryContext]) -> dict[str
         return await _handle_confirm_plan(state, ctx)
 
     if intent.kind == "knowledge_qa":
+        await _emit_step(
+            ctx,
+            {"step": "tool_call", "tool_name": "search_knowledge", "title": "检索运营规则知识库", "status": "running"},
+        )
         qa_result, record = await search_knowledge_tool(
             ctx["session_factory"],
             organization_id=ctx["organization_id"],
@@ -573,6 +612,16 @@ async def respond(state: QueryState, runtime: Runtime[QueryContext]) -> dict[str
             actor_roles=ctx.get("actor_roles", [Role.OPERATOR]),
             query=state["message"],
             settings=ctx.get("settings"),
+        )
+        await _emit_step(
+            ctx,
+            {
+                "step": "tool_call",
+                "tool_name": "search_knowledge",
+                "title": "检索运营规则知识库",
+                "detail": f"命中 {len(qa_result.citations)} 条引用",
+                "status": "done",
+            },
         )
         answer_text = await synthesize_knowledge_answer(
             state["message"],
@@ -588,6 +637,24 @@ async def respond(state: QueryState, runtime: Runtime[QueryContext]) -> dict[str
                 tool_calls=1,
                 knowledge=qa_result,
             ),
+        }
+
+    if intent.kind == "analytics_research":
+        answer, records = await run_readonly_research(
+            state["message"],
+            shop_id=ctx["shop_id"],
+            shop_name=ctx["shop_name"],
+            business_day=ctx["business_day"],
+            timezone_name=ctx["timezone_name"],
+            session_factory=ctx["session_factory"],
+            settings=ctx.get("settings"),
+            use_llm_planner=(classify is _gateway_classify),
+            on_step=ctx.get("on_step"),
+        )
+        return {
+            "task_type": "analytics_research",
+            "tool_records": records,
+            "answer": answer,
         }
 
     if intent.kind == "order_query":

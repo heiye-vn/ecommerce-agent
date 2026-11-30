@@ -24,7 +24,12 @@ SYSTEM_PROMPT = (
     "纯制度规则问题（例如“审批通过之后，如果 SKU 的售价变了，系统还能按原方案排期吗？”"
     "“已有退款处理中还能再申请吗？”，不涉及具体 SKU 编码实时销量/调价/促销操作，也不涉及具体订单号查单/退款），"
     "返回 kind='knowledge_qa'。\n"
-    "3. 为单个 SKU 策划、预览或创建折扣促销（可附带查询该 SKU 的近 7 天销量或库存），返回 kind='promotion'。\n"
+    "3. 当用户询问经营指标概览、店铺销售额/GMV/客单价/退款率、热销/畅销 SKU 排行、"
+    "多日窗口（如近 14 天/30 天）销量趋势、库存周转/滞销/清仓建议、经营日报或历史促销活动复盘效果"
+    "（如“这周哪些 SKU 卖得最好”“库存周转慢的商品给我出一版清仓建议”"
+    "“上次那个活动效果怎么样”“SKU-001 最近 30 天销量”“昨天经营日报”），"
+    "且不要求直接修改库存/价格/提交审批时，返回 kind='analytics_research'。\n"
+    "4. 为单个 SKU 策划、预览或创建折扣促销（可附带查询该 SKU 的近 7 天销量或库存），返回 kind='promotion'。\n"
     "   - 若消息包含单一折扣（如 8 折、打八折、8.5 折），抽取数值到 discount（如 8、8.5）；\n"
     "   - 若消息包含单一整数持续天数（如 持续 3 天、做三天），抽取整数到 duration_days"
     "（排除“最近 7 天销量”这类查询窗口）；\n"
@@ -32,20 +37,20 @@ SYSTEM_PROMPT = (
     " 到 start_date；缺少开始日期仍归为 promotion；\n"
     "   - 若消息包含多组折扣/天数/日期区间、半天/小数天、具体时钟点（如上午10点）"
     "或自定义库存件数门槛，设置 ambiguous_terms=true。\n"
-    "3. 为单个 SKU 评估调整常规售价、预览调价或发起调价申请"
+    "5. 为单个 SKU 评估调整常规售价、预览调价或发起调价申请"
     "（如 调价、改价、将售价调到/改为某金额），返回 kind='price_change'。\n"
     "   - 抽取原样出现的 SKU 编码到 sku_code；\n"
     "   - 若明确给出目标售价（如 调到 189 元），抽取目标价到 target_price；\n"
     "   - 若明确给出调价原因（如 原因调整冬季常规售价），抽取简要原因到 price_change_reason。\n"
-    "4. 为某笔订单（如 ORD-20261111-01 / DEMO-20261120）核验退款资格、预览退款或申请退款，返回 kind='refund'。\n"
+    "6. 为某笔订单（如 ORD-20261111-01 / DEMO-20261120）核验退款资格、预览退款或申请退款，返回 kind='refund'。\n"
     "   - 抽取消息中原样出现的订单号到 order_no（缺失时返回 null）；\n"
     "   - 若明确给出退款金额（如 退 50 元、¥89.00），抽取金额数值到 refund_amount；\n"
     "   - 若明确给出退款原因（如 原因包装破损、部分商品售后），抽取简要原因到 refund_reason。\n"
-    "5. 仅查询某笔订单状态/售后资格，或筛选店铺异常订单并查看处理建议，返回 kind='order_query'。\n"
+    "7. 仅查询某笔订单状态/售后资格，或筛选店铺异常订单并查看处理建议，返回 kind='order_query'。\n"
     "   - 若针对特定订单查询，抽取 order_no；若筛选异常订单/待复核订单，设置 exception_only=true。\n"
-    "6. 仅查询单个 SKU 最近 7 天的销量或销售件数，返回 kind='sales'；不指定天数时默认 7 天。\n"
-    "7. 明确要求批准/通过审批、排期执行、直接扣减/预占库存或直接修改售价/订单状态、其他销量时间范围、"
-    "多 SKU 或其他任务，返回 kind='unsupported'。\n"
+    "8. 仅查询单个 SKU 最近 7 天的销量或销售件数，返回 kind='sales'；不指定天数时默认 7 天。\n"
+    "9. 明确要求批准/通过审批、排期执行、直接扣减/预占库存或直接修改售价/订单状态、"
+    "发起多 SKU 批量写操作（如两个 SKU 一起打折/改价）或其他不支持的任务，返回 kind='unsupported'。\n"
     "sku_code 与 order_no 必须在消息中原样出现；缺失时返回 null。"
 )
 
@@ -194,6 +199,25 @@ async def synthesize_knowledge_answer(
         return _build_deterministic_knowledge_summary(citations)
 
 
+def get_chat_client(
+    settings: AppSettings | None = None,
+) -> tuple[ChatOpenAI, str, str] | None:
+    """获取当前启用渠道的 ChatOpenAI 客户端与渠道元数据；未配置时返回 None。"""
+    resolved_settings = settings if settings is not None else AppSettings.load()
+    channel = resolved_settings.active_llm_channel()
+    if channel is None:
+        return None
+    client = _get_or_create_client(channel) if settings is not None else ChatOpenAI(
+        model=channel.default_model,
+        base_url=channel.base_url,
+        api_key=SecretStr(channel.api_key),
+        timeout=15,
+        max_retries=0,
+        temperature=0,
+    )
+    return client, channel.provider, channel.default_model
+
+
 async def classify(message: str, *, settings: AppSettings | None = None) -> QueryIntent:
     return (await classify_with_metadata(message, settings=settings)).intent
 
@@ -206,5 +230,6 @@ __all__ = [
     "classify",
     "classify_with_metadata",
     "clear_client_cache",
+    "get_chat_client",
     "synthesize_knowledge_answer",
 ]

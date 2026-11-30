@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import Order, Refund
 from app.schemas.agent import (
+    ORDER_NO_PATTERN,
     AgentAnswer,
     OrderDiagnosticItem,
     OrderQueryResult,
@@ -35,9 +36,11 @@ def parse_refund_amount(
     amount_hint: Decimal | None = None,
     allow_bare_number: bool = False,
 ) -> Decimal | None:
-    if AMBIGUOUS_AMOUNT.search(message):
+    # 剥离订单编号（如 ORD-20261111-01 中的连字符数字），避免误判为模糊金额区间
+    cleaned = ORDER_NO_PATTERN.sub(" ", message)
+    if AMBIGUOUS_AMOUNT.search(cleaned):
         return None
-    matches = AMOUNT_WITH_UNIT.findall(message)
+    matches = AMOUNT_WITH_UNIT.findall(cleaned)
     if len(matches) == 1:
         raw = matches[0][0] or matches[0][1]
         try:
@@ -49,7 +52,7 @@ def parse_refund_amount(
         return None
 
     if allow_bare_number:
-        pure = PURE_AMOUNT.fullmatch(message)
+        pure = PURE_AMOUNT.fullmatch(cleaned)
         if pure:
             value = Decimal(pure.group(1)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
             return value if value > Decimal("0.00") else None

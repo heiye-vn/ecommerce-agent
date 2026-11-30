@@ -5,6 +5,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import AppError
+from app.core.telemetry import get_trace_id
 from app.models.agent import AgentMessage, AgentSession, AgentTask, AgentToolCall
 from app.schemas.agent import (
     AgentAnswer,
@@ -173,6 +174,8 @@ async def record_turn(
         plan_payload = answer.order_result.model_dump(mode="json")
     elif answer.knowledge is not None:
         plan_payload = answer.knowledge.model_dump(mode="json")
+    elif answer.analytics_report is not None:
+        plan_payload = answer.analytics_report.model_dump(mode="json")
     elif answer.sales is not None:
         plan_payload = answer.sales.model_dump(mode="json")
 
@@ -182,6 +185,7 @@ async def record_turn(
         status=answer.kind,
         llm_provider=llm_provider,
         model_name=model_name,
+        trace_id=get_trace_id(),
         input_json={"message": user_message},
         plan_json=plan_payload,
     )

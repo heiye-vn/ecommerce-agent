@@ -20,16 +20,31 @@ from app.schemas.agent import (
     PendingRefundPlan,
     PromotionContext,
 )
+from app.schemas.analytics import (
+    AnalyticsOverviewResponse,
+    DailyReportResponse,
+    InventoryTurnoverResponse,
+    PromotionReviewResponse,
+)
+from app.schemas.catalog import CatalogSku
 from app.schemas.orders import SkuSales
 from app.schemas.price_changes import PriceChangeCreateRequest, PriceChangeSubmitResponse
-from app.schemas.promotions import PromotionCreateRequest, PromotionSubmitResponse
+from app.schemas.promotions import PromotionCreateRequest, PromotionSubmitResponse, PromotionSummary
 from app.schemas.refunds import RefundCreateRequest, RefundSubmitResponse
+from app.services.analytics import (
+    get_analytics_overview,
+    get_daily_report,
+    get_inventory_turnover,
+    get_promotion_review,
+)
+from app.services.catalog import list_skus
+from app.services.inventory import LOW_STOCK_THRESHOLD
 from app.services.knowledge import build_embedding_client, build_rerank_client, search_knowledge_base
 from app.services.orders import sku_sales
 from app.services.price_change_preview import preview_price_change
 from app.services.price_changes import submit_price_change
 from app.services.promotion_preview import preview_promotion
-from app.services.promotions import submit_promotion
+from app.services.promotions import list_promotions, submit_promotion
 from app.services.refund_preview import preview_refund, query_orders_for_agent
 from app.services.refunds import submit_refund
 
@@ -563,6 +578,8 @@ async def search_knowledge_tool(
                 embedding_model=resolved_settings.dashscope_embedding_model,
                 embedding_dim=resolved_settings.dashscope_embedding_dimensions,
                 top_n=top_n,
+                fault_session_factory=session_factory,
+                sandbox_mode=resolved_settings.sandbox_mode,
             )
         elapsed_ms = int((perf_counter() - started) * 1000)
         qa_result = KnowledgeQaResult(
@@ -589,4 +606,210 @@ async def search_knowledge_tool(
         )
     except Exception as exc:
         logger.warning("Agent tool search_knowledge failed: %s", type(exc).__name__)
+        raise
+
+
+async def get_analytics_overview_tool(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    shop_id: int,
+    as_of: date,
+    days: int = 7,
+) -> tuple[AnalyticsOverviewResponse, ToolCallRecord]:
+    """只读查询本店经营概览与 SKU 销量排行，支持 1~90 天统计窗口。"""
+    resolved_days = max(1, min(90, int(days)))
+    started = perf_counter()
+    request_payload = {"shop_id": shop_id, "as_of": as_of.isoformat(), "days": resolved_days}
+    try:
+        async with session_factory() as session:
+            result = await get_analytics_overview(
+                session, shop_id=shop_id, as_of=as_of, days=resolved_days
+            )
+        elapsed_ms = int((perf_counter() - started) * 1000)
+        return result, ToolCallRecord(
+            tool_name="get_analytics_overview",
+            request_json=request_payload,
+            response_summary={
+                "days": result.days,
+                "paid_gmv": str(result.paid_gmv),
+                "paid_orders": result.paid_orders,
+                "top_skus": [item.sku_code for item in result.sku_ranking[:3]],
+            },
+            status="succeeded",
+            duration_ms=elapsed_ms,
+        )
+    except Exception as exc:
+        logger.warning("Agent tool get_analytics_overview failed: %s", type(exc).__name__)
+        raise
+
+
+async def get_daily_report_tool(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    shop_id: int,
+    report_date: date,
+) -> tuple[DailyReportResponse, ToolCallRecord]:
+    """只读查询指定自然日的店铺经营日报与事实摘要。"""
+    started = perf_counter()
+    request_payload = {"shop_id": shop_id, "report_date": report_date.isoformat()}
+    try:
+        async with session_factory() as session:
+            result = await get_daily_report(session, shop_id=shop_id, report_date=report_date)
+        elapsed_ms = int((perf_counter() - started) * 1000)
+        return result, ToolCallRecord(
+            tool_name="get_daily_report",
+            request_json=request_payload,
+            response_summary={
+                "report_date": result.metrics.report_date.isoformat(),
+                "paid_gmv": str(result.metrics.paid_gmv),
+                "paid_orders": result.metrics.paid_orders,
+                "facts_count": len(result.facts),
+            },
+            status="succeeded",
+            duration_ms=elapsed_ms,
+        )
+    except Exception as exc:
+        logger.warning("Agent tool get_daily_report failed: %s", type(exc).__name__)
+        raise
+
+
+async def get_inventory_turnover_tool(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    shop_id: int,
+    as_of: date,
+    days: int = 7,
+) -> tuple[InventoryTurnoverResponse, ToolCallRecord]:
+    """只读查询在售 SKU 库存周转率与低库存/异常指标。"""
+    resolved_days = max(1, min(90, int(days)))
+    started = perf_counter()
+    request_payload = {"shop_id": shop_id, "as_of": as_of.isoformat(), "days": resolved_days}
+    try:
+        async with session_factory() as session:
+            result = await get_inventory_turnover(
+                session, shop_id=shop_id, as_of=as_of, days=resolved_days
+            )
+        elapsed_ms = int((perf_counter() - started) * 1000)
+        return result, ToolCallRecord(
+            tool_name="get_inventory_turnover",
+            request_json=request_payload,
+            response_summary={
+                "days": result.days,
+                "sku_count": len(result.items),
+                "low_stock_count": result.low_stock_count,
+                "overall_turnover_rate": str(result.overall_turnover_rate),
+            },
+            status="succeeded",
+            duration_ms=elapsed_ms,
+        )
+    except Exception as exc:
+        logger.warning("Agent tool get_inventory_turnover failed: %s", type(exc).__name__)
+        raise
+
+
+async def list_promotions_tool(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    shop_id: int,
+) -> tuple[list[PromotionSummary], ToolCallRecord]:
+    """只读查询当前店铺促销活动列表，用于定位复盘活动 ID 或检查状态。"""
+    started = perf_counter()
+    request_payload = {"shop_id": shop_id}
+    try:
+        async with session_factory() as session:
+            result = await list_promotions(session, shop_id=shop_id)
+        elapsed_ms = int((perf_counter() - started) * 1000)
+        return result, ToolCallRecord(
+            tool_name="list_promotions",
+            request_json=request_payload,
+            response_summary={
+                "count": len(result),
+                "promotion_nos": [item.promotion_no for item in result[:5]],
+            },
+            status="succeeded",
+            duration_ms=elapsed_ms,
+        )
+    except Exception as exc:
+        logger.warning("Agent tool list_promotions failed: %s", type(exc).__name__)
+        raise
+
+
+async def get_promotion_review_tool(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    shop_id: int,
+    promotion_id: int,
+) -> tuple[PromotionReviewResponse, ToolCallRecord]:
+    """只读查询单个促销活动期与基线期对比复盘。"""
+    started = perf_counter()
+    request_payload = {"shop_id": shop_id, "promotion_id": promotion_id}
+    try:
+        async with session_factory() as session:
+            result = await get_promotion_review(
+                session, shop_id=shop_id, promotion_id=promotion_id
+            )
+        elapsed_ms = int((perf_counter() - started) * 1000)
+        return result, ToolCallRecord(
+            tool_name="get_promotion_review",
+            request_json=request_payload,
+            response_summary={
+                "promotion_no": result.promotion_no,
+                "promo_units": result.promo_units,
+                "baseline_units": result.baseline_units,
+                "duration_days": result.duration_days,
+            },
+            status="succeeded",
+            duration_ms=elapsed_ms,
+        )
+    except Exception as exc:
+        logger.warning("Agent tool get_promotion_review failed: %s", type(exc).__name__)
+        raise
+
+
+async def query_catalog_tool(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    shop_id: int,
+    keyword: str | None = None,
+    low_stock_only: bool = False,
+) -> tuple[list[CatalogSku], ToolCallRecord]:
+    """只读检索本店商品 SKU 售价与库存快照，支持关键字和低库存过滤。"""
+    started = perf_counter()
+    cleaned_keyword = keyword.strip() if keyword and keyword.strip() else None
+    request_payload = {
+        "shop_id": shop_id,
+        "keyword": cleaned_keyword,
+        "low_stock_only": low_stock_only,
+    }
+    try:
+        async with session_factory() as session:
+            rows = await list_skus(session, shop_id)
+        if cleaned_keyword:
+            kw_lower = cleaned_keyword.lower()
+            rows = [
+                item
+                for item in rows
+                if kw_lower in item.sku_code.lower()
+                or kw_lower in item.product_name.lower()
+                or kw_lower in item.category.lower()
+            ]
+        if low_stock_only:
+            rows = [
+                item
+                for item in rows
+                if item.available_qty is not None and item.available_qty < LOW_STOCK_THRESHOLD
+            ]
+        elapsed_ms = int((perf_counter() - started) * 1000)
+        return rows, ToolCallRecord(
+            tool_name="query_catalog",
+            request_json=request_payload,
+            response_summary={
+                "matched_count": len(rows),
+                "sku_codes": [item.sku_code for item in rows[:6]],
+            },
+            status="succeeded",
+            duration_ms=elapsed_ms,
+        )
+    except Exception as exc:
+        logger.warning("Agent tool query_catalog failed: %s", type(exc).__name__)
         raise
