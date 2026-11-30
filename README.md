@@ -9,7 +9,7 @@ CommerceAgent 是一个仅面向桌面端的可控执行型电商运营 Agent �
 
 ## 项目状态
 
-当前仓库已完成**阶段 0–6 全闭环开发（含阶段 6A Agent 多步只读研究与 SSE 流式评测 + 阶段 6B 系统管理收官、动态业务时钟、持久化故障模拟、全链路 `trace_id` 追踪与容器化一键部署）**，包含：
+当前仓库已完成**阶段 0–7 全闭环开发（含阶段 6A/6B 评测与可观测沙箱部署 + 阶段 7A/7B 会话持久化、真实 Token 流式、分析行动联动与商品巡检补货）**，包含：
 
 - 产品定位、业务规则、核心表结构与分阶段计划的[产品设计](docs/product-design.md)。
 - [各阶段实施计划与交付验证报告](docs/deliverables/)。
@@ -29,6 +29,8 @@ CommerceAgent 是一个仅面向桌面端的可控执行型电商运营 Agent �
 - **阶段 5B**：知识库管理与 RAG 混合检索闭环（`knowledge_documents` / `knowledge_chunks` + PostgreSQL `pgvector` 1024 维向量检索 + 词法 `TSVECTOR` GIN 检索 + RRF 融合 + 阿里百炼 `qwen3.7-text-embedding-flash` & `qwen3.7-text-rerank` 精排及超时降级）、前置组织/店铺/角色与当前已索引版本隔离、Agent 规则问答引用来源与只读隔离声明，以及桌面端知识库管理页（`/knowledge`）与引用预览面板。
 - **阶段 6A（Agent 智能升级与评测）**：受控 8 工具多步只读研究子图（`analytics_research` 覆盖 7/30 天排行、库存周转、清仓建议、日报与活动复盘）、`POST /api/shops/{shop_id}/agent/query/stream` SSE 流式响应链路与前端「停止生成」/「只读查询进度」步骤卡、32 条黄金评测集（[cases.json](backend/tests/agent/eval/cases.json)）与离线 CI + 在线双渠道评测脚本（`scripts/eval_agent.py`）。
 - **阶段 6B（系统管理收官与容器部署）**：`0011` 迁移与全链路 `trace_id`（`HTTP → AgentTask → Job → OutboxEvent → Consumer → AuditLog`）、跨进程动态沙箱时钟（`sandbox_runtime_state`）与持久化故障注入（`sandbox_fault_rules` 覆盖 Worker 暂态/不可恢复异常与 Rerank 降级）、组织管理员（`admin.demo`）与系统管理最后 3 个工作台（`/permissions`、`/audit`、`/sandbox`）、侧栏左下角「本地业务沙箱」状态卡，以及 `Dockerfile` / `nginx.conf` / `docker-compose.yml` 全栈编排。
+- **阶段 7A（会话持久化与流式体验升级）**：零迁移复用 `agent_sessions` / `agent_messages` 落地 `GET/PATCH/DELETE` 会话管理接口、完整结构化卡片快照刷新恢复（URL `?session=<id>`）、知识库与多步研究真实 Token 级 SSE 流式推送、零依赖安全富文本渲染组件 `RichMessage` 与工作台「历史会话」右侧抽屉。
+- **阶段 7B（「分析 → 行动」联动与商品巡检补货）**：`GET /api/shops/{shop_id}/catalog/health` 商品资料完整性/毛利巡检与日均销量安全库存补货建议、第 9 个 Agent 只读工具 `get_catalog_health`、同店分析上下文 `research_context` 持久化与受控跨轮指代消解（强制保留预览与人工审批红线，拦截批量与跨店指代）、分析卡片一键起草行动按钮，以及「商品运营」页第 4 个 Tab「资料巡检与补货建议」（黄金评测集扩充至 36 条）。
 - PostgreSQL(pgvector)、Redis 与 RabbitMQ 的本地 Compose 编排。
 
 ## 核心设计
