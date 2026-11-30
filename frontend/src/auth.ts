@@ -103,8 +103,9 @@ export async function readShop(
   { shopId, accessToken, onSessionRenewed }: ShopReadProps,
   signal?: AbortSignal,
   payload?: object,
-  options?: { idempotencyKey?: string; accept?: string },
+  options?: { idempotencyKey?: string; accept?: string; method?: "GET" | "POST" | "PATCH" | "DELETE" },
 ): Promise<Response | undefined> {
+  const method = options?.method ?? (payload ? "POST" : "GET")
   const request = (token: string) => {
     const headers: Record<string, string> = {
       Authorization: `Bearer ${token}`,
@@ -113,7 +114,8 @@ export async function readShop(
       ...(options?.accept && { Accept: options.accept }),
     }
     return fetch(`/api/shops/${shopId}/${resource}`, {
-      ...(payload && { method: "POST", body: JSON.stringify(payload) }),
+      ...(method !== "GET" && { method }),
+      ...(payload && { body: JSON.stringify(payload) }),
       headers,
       signal,
     })

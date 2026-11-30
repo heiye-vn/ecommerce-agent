@@ -29,14 +29,24 @@ async function parseApiError(response: Response): Promise<ApiError> {
 export async function fetchShopJson<Data>(
   resource: string,
   auth: ShopReadProps,
-  options?: { signal?: AbortSignal; payload?: object; idempotencyKey?: string },
+  options?: {
+    signal?: AbortSignal
+    payload?: object
+    idempotencyKey?: string
+    method?: "GET" | "POST" | "PATCH" | "DELETE"
+  },
 ): Promise<Data> {
   const response = await readShop(
     resource,
     auth,
     options?.signal,
     options?.payload,
-    options?.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : undefined,
+    options?.idempotencyKey || options?.method
+      ? {
+          ...(options.idempotencyKey && { idempotencyKey: options.idempotencyKey }),
+          ...(options.method && { method: options.method }),
+        }
+      : undefined,
   )
   if (!response) {
     throw new ApiError(403, "SHOP_ACCESS_DENIED", "当前店铺授权已变更。")

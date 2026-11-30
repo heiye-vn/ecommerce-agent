@@ -2,7 +2,7 @@ import { InboxOutlined, SearchOutlined } from "@ant-design/icons"
 import { useQueryClient } from "@tanstack/react-query"
 import { Alert, App as AntApp, Button, Form, Input, InputNumber, Modal, Select, Spin, Table } from "antd"
 import type { TableColumnsType } from "antd"
-import { useState } from "react"
+import { useEffect, useState } from "react"
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom"
 
 import { ApiError } from "../../api/client"
@@ -10,12 +10,14 @@ import {
   applyInventoryMovementRequest,
   cancelPriceChangeRequest,
   submitPriceChangeRequest,
+  useCatalogHealthQuery,
   useCatalogQuery,
   useInventoryMovementsQuery,
   useInventoryOverviewQuery,
   usePriceChangeDetailQuery,
   usePriceChangesQuery,
   usePriceHistoriesQuery,
+  type CatalogHealthIssue,
   type CatalogSku,
   type InventoryMovementItem,
   type InventoryMovementType,
@@ -23,6 +25,7 @@ import {
   type PriceChangeStatus,
   type PriceChangeSummary,
   type PriceHistoryItem,
+  type ReplenishmentSuggestionItem,
 } from "../../api/queries"
 import type { ShopReadProps } from "../../auth"
 import styles from "./index.module.css"
@@ -796,6 +799,281 @@ function PriceChangeDetailView({
   )
 }
 
+const replenishmentPriorityMeta: Record<
+  ReplenishmentSuggestionItem["priority"],
+  { label: string; cls: string }
+> = {
+  urgent: { label: "紧急补货", cls: "pillDanger" },
+  recommended: { label: "建议补货", cls: "pillPending" },
+  healthy: { label: "库存充足", cls: "activePill" },
+}
+
+function CatalogHealthWorkspace({
+  onJumpToTab,
+  ...props
+}: CatalogPageProps & {
+  onJumpToTab: (tab: "inventory" | "pricing", skuCode: string) => void
+}) {
+  const navigate = useNavigate()
+  const [days, setDays] = useState(7)
+  const [safetyDays, setSafetyDays] = useState(14)
+  const healthQuery = useCatalogHealthQuery(props, days, safetyDays, true)
+  const data = healthQuery.isSuccess ? healthQuery.data : null
+
+  const issueColumns: TableColumnsType<CatalogHealthIssue> = [
+    {
+      title: "商品 / SKU",
+      width: "24%",
+      render: (_, row) => (
+        <div className={styles.productText}>
+          <strong title={row.product_name}>{row.product_name}</strong>
+          <span className={styles.code}>{row.sku_code} · {row.category}</span>
+        </div>
+      ),
+    },
+    {
+      title: "问题级别",
+      width: "12%",
+      dataIndex: "severity",
+      render: (severity: CatalogHealthIssue["severity"]) => (
+        <span className={severity === "error" ? styles.pillDanger : styles.pillPending}>
+          {severity === "error" ? "严重" : "预警"}
+        </span>
+      ),
+    },
+    {
+      title: "检查项与明细",
+      width: "34%",
+      render: (_, row) => (
+        <div className={styles.healthCellText}>
+          <strong>{row.title}</strong>
+          <span>{row.detail}</span>
+        </div>
+      ),
+    },
+    {
+      title: "处理建议",
+      width: "18%",
+      dataIndex: "suggestion",
+      render: (text: string) => <span className={styles.healthSuggestion}>{text}</span>,
+    },
+    {
+      title: "快捷处理",
+      width: "12%",
+      align: "right",
+      render: (_, row) =>
+        row.suggested_action === "price_change" ? (
+          <Button size="small" onClick={() => onJumpToTab("pricing", row.sku_code)}>
+            去调价
+          </Button>
+        ) : row.suggested_action === "inventory" ? (
+          <Button size="small" onClick={() => onJumpToTab("inventory", row.sku_code)}>
+            去库存
+          </Button>
+        ) : (
+          <span className={styles.mutedNote}>—</span>
+        ),
+    },
+  ]
+
+  const replenishmentColumns: TableColumnsType<ReplenishmentSuggestionItem> = [
+    {
+      title: "商品 / SKU",
+      width: "23%",
+      render: (_, row) => (
+        <div className={styles.productText}>
+          <strong title={row.product_name}>{row.product_name}</strong>
+          <span className={styles.code}>{row.sku_code} · 售价 ¥{row.current_price}</span>
+        </div>
+      ),
+    },
+    {
+      title: `近 ${days} 日销量`,
+      width: "13%",
+      align: "right",
+      className: styles.number,
+      render: (_, row) => (
+        <div className={styles.productText} style={{ textAlign: "right" }}>
+          <strong>{row.units_sold} 件</strong>
+          <span>日均 {row.daily_sales} 件</span>
+        </div>
+      ),
+    },
+    {
+      title: "当前可售",
+      width: "10%",
+      align: "right",
+      className: styles.number,
+      render: (_, row) => quantityCell(row.available_qty),
+    },
+    {
+      title: "预计可售",
+      width: "10%",
+      align: "right",
+      className: styles.number,
+      render: (_, row) => (row.days_of_supply !== null ? `${row.days_of_supply} 天` : "—"),
+    },
+    {
+      title: "建议补货",
+      width: "11%",
+      align: "right",
+      className: styles.number,
+      render: (_, row) => (
+        <strong>{row.recommended_restock_qty > 0 ? `+${row.recommended_restock_qty} 件` : "0 件"}</strong>
+      ),
+    },
+    {
+      title: "优先级",
+      width: "11%",
+      dataIndex: "priority",
+      render: (priority: ReplenishmentSuggestionItem["priority"]) => {
+        const meta = replenishmentPriorityMeta[priority]
+        return <span className={styles[meta.cls as keyof typeof styles] ?? styles.pill}>{meta.label}</span>
+      },
+    },
+    {
+      title: "操作",
+      width: "22%",
+      align: "right",
+      render: (_, row) => (
+        <div className={styles.healthActions}>
+          <Button size="small" onClick={() => onJumpToTab("inventory", row.sku_code)}>
+            去入库
+          </Button>
+          <Button
+            size="small"
+            onClick={() =>
+              navigate(`/?q=${encodeURIComponent(`给 ${row.sku_code} 做 8 折、持续 3 天的促销`)}`)
+            }
+          >
+            Agent 评估
+          </Button>
+        </div>
+      ),
+    },
+  ]
+
+  if (healthQuery.isPending) {
+    return (
+      <div className={styles.feedback} role="status">
+        <Spin size="small" /> 正在巡检商品资料并核算补货建议…
+      </div>
+    )
+  }
+
+  if (healthQuery.isError) {
+    const status = healthQuery.error instanceof ApiError ? healthQuery.error.status : undefined
+    return (
+      <Alert
+        type={status === 403 ? "warning" : "error"}
+        showIcon
+        message={status === 403 ? "没有权限查看商品巡检数据" : "加载商品巡检与补货建议失败"}
+        action={<Button onClick={() => { void healthQuery.refetch() }}>重试</Button>}
+      />
+    )
+  }
+
+  if (!data) return null
+
+  return (
+    <section aria-labelledby="catalog-health-heading" className={styles.healthWrap}>
+      <div className={styles.inventoryToolbarRow}>
+        <div>
+          <div className={styles.sectionBar} style={{ marginBottom: 4 }}>
+            <h2 id="catalog-health-heading">资料巡检与补货建议</h2>
+          </div>
+          <p className={styles.mutedNote}>{data.methodology}</p>
+        </div>
+        <div className={styles.inventoryActions}>
+          <Select<number>
+            aria-label="销量统计窗口"
+            className={styles.filterCompact}
+            virtual={false}
+            value={days}
+            onChange={setDays}
+            options={[
+              { value: 7, label: "近 7 天销量" },
+              { value: 14, label: "近 14 天销量" },
+              { value: 30, label: "近 30 天销量" },
+            ]}
+          />
+          <Select<number>
+            aria-label="安全库存天数"
+            className={styles.filterCompact}
+            virtual={false}
+            value={safetyDays}
+            onChange={setSafetyDays}
+            options={[
+              { value: 7, label: "安全库存 7 天" },
+              { value: 14, label: "安全库存 14 天" },
+              { value: 30, label: "安全库存 30 天" },
+            ]}
+          />
+        </div>
+      </div>
+
+      <dl className={styles.snapshotBand}>
+        <div>
+          <dt>在售 SKU 覆盖</dt>
+          <dd>{data.active_skus}</dd>
+          <span>总计 {data.total_skus} 个商品规格</span>
+        </div>
+        <div>
+          <dt>资料与毛利异常</dt>
+          <dd>{data.issue_count}</dd>
+          <span>严重 {data.error_issue_count} 项</span>
+        </div>
+        <div>
+          <dt>紧急补货 SKU</dt>
+          <dd>{data.urgent_restock_count}</dd>
+          <span>低库存线 {data.low_stock_threshold} 件 / 建议 {data.recommended_restock_count} 个</span>
+        </div>
+        <div className={styles.snapshotHighlight}>
+          <dt>建议补货总件数</dt>
+          <dd>{data.total_recommended_qty}</dd>
+          <span>统计窗口 {data.start_date} – {data.end_date}</span>
+        </div>
+      </dl>
+
+      <div className={styles.healthPanels}>
+        <div className={styles.panel}>
+          <div className={styles.toolbar}>
+            <strong className={styles.panelHeading}>商品资料完整性与毛利巡检</strong>
+            <span className={styles.shopCount}>
+              {data.issue_count > 0 ? `发现 ${data.issue_count} 项问题` : "全部通过巡检"}
+            </span>
+          </div>
+          <Table<CatalogHealthIssue>
+            className={styles.table}
+            rowKey={row => `${row.sku_code}-${row.issue_code}`}
+            columns={issueColumns}
+            pagination={false}
+            tableLayout="fixed"
+            dataSource={data.issues}
+            locale={{ emptyText: "当前店铺全部 SKU 的毛利基线与库存快照均正常。" }}
+          />
+        </div>
+
+        <div className={styles.panel}>
+          <div className={styles.toolbar}>
+            <strong className={styles.panelHeading}>SKU 补货建议明细</strong>
+            <span className={styles.shopCount}>按紧迫程度与预计可售天数排序</span>
+          </div>
+          <Table<ReplenishmentSuggestionItem>
+            className={styles.table}
+            rowKey="sku_code"
+            columns={replenishmentColumns}
+            pagination={false}
+            tableLayout="fixed"
+            dataSource={data.replenishment_items}
+            locale={{ emptyText: "当前店铺暂无在售 SKU。" }}
+          />
+        </div>
+      </div>
+    </section>
+  )
+}
+
 export default function CatalogPage(props: CatalogPageProps) {
   const { requestId } = useParams()
   if (requestId !== undefined) {
@@ -808,10 +1086,27 @@ function CatalogWorkspace(props: CatalogPageProps) {
   const { onSignIn } = props
   const [searchParams] = useSearchParams()
   const tabParam = searchParams.get("tab")
-  const initialTab: "overview" | "inventory" | "pricing" =
-    tabParam === "inventory" ? "inventory" : tabParam === "pricing" ? "pricing" : "overview"
-  const initialSku = searchParams.get("sku") ?? undefined
-  const [activeTab, setActiveTab] = useState<"overview" | "inventory" | "pricing">(initialTab)
+  const skuParam = searchParams.get("sku") ?? undefined
+  const resolveTab = (raw: string | null): "overview" | "inventory" | "pricing" | "health" =>
+    raw === "inventory" ? "inventory" : raw === "pricing" ? "pricing" : raw === "health" ? "health" : "overview"
+  const [activeTab, setActiveTab] = useState<"overview" | "inventory" | "pricing" | "health">(() =>
+    resolveTab(tabParam),
+  )
+  const [focusedSku, setFocusedSku] = useState<string | undefined>(skuParam)
+
+  useEffect(() => {
+    if (tabParam) {
+      setActiveTab(resolveTab(tabParam))
+    }
+    if (skuParam) {
+      setFocusedSku(skuParam)
+    }
+  }, [tabParam, skuParam])
+
+  function handleJumpToTab(tab: "inventory" | "pricing", skuCode: string) {
+    setFocusedSku(skuCode)
+    setActiveTab(tab)
+  }
   const query = useCatalogQuery(props)
   const [search, setSearch] = useState("")
   const [category, setCategory] = useState<string>()
@@ -896,12 +1191,28 @@ function CatalogWorkspace(props: CatalogPageProps) {
         >
           调价记录
         </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "health"}
+          className={`${styles.viewTab} ${activeTab === "health" ? styles.viewTabActive : ""}`}
+          onClick={() => setActiveTab("health")}
+        >
+          资料巡检与补货建议
+        </button>
       </div>
 
       {activeTab === "inventory" ? (
-        <InventoryWorkspace {...props} initialSku={initialSku} />
+        <InventoryWorkspace key={`${props.shopId}-inv-${focusedSku ?? "default"}`} {...props} initialSku={focusedSku} />
       ) : activeTab === "pricing" ? (
-        <PricingWorkspace {...props} catalogRows={rows} initialSku={initialSku} />
+        <PricingWorkspace
+          key={`${props.shopId}-prc-${focusedSku ?? "default"}`}
+          {...props}
+          catalogRows={rows}
+          initialSku={focusedSku}
+        />
+      ) : activeTab === "health" ? (
+        <CatalogHealthWorkspace {...props} onJumpToTab={handleJumpToTab} />
       ) : (
         <section aria-labelledby="catalog-heading">
           <div className={styles.sectionBar}><h2 id="catalog-heading">商品 / SKU</h2></div>

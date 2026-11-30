@@ -1257,3 +1257,144 @@ export function createSandboxFaultRequest(
 export function disableSandboxFaultRequest(auth: ApiAuthProps, ruleId: number) {
   return fetchApiJson<SandboxFaultRuleItem>(`sandbox/faults/${ruleId}`, auth, { method: "DELETE" })
 }
+
+export type AgentSessionSummary = {
+  id: number
+  shop_id: number
+  title: string
+  message_count: number
+  last_kind: string | null
+  has_pending_plan: boolean
+  awaiting_follow_up: "promotion" | "refund" | "price_change" | null
+  created_at: string
+  updated_at: string
+}
+
+export type AgentSessionMessageItem = {
+  id: number
+  role: "user" | "assistant"
+  content: string
+  created_at: string
+  answer: Record<string, unknown> | null
+}
+
+export type AgentSessionDetail = {
+  id: number
+  shop_id: number
+  title: string
+  has_pending_plan: boolean
+  awaiting_follow_up: "promotion" | "refund" | "price_change" | null
+  created_at: string
+  updated_at: string
+  messages: AgentSessionMessageItem[]
+}
+
+export type AgentSessionDeleteResponse = {
+  deleted: boolean
+  session_id: number
+}
+
+export function fetchAgentSessions(auth: ShopReadProps, limit = 30, signal?: AbortSignal) {
+  return fetchShopJson<AgentSessionSummary[]>(`agent/sessions?limit=${limit}`, auth, { signal })
+}
+
+export function fetchAgentSessionDetail(auth: ShopReadProps, sessionId: number, signal?: AbortSignal) {
+  return fetchShopJson<AgentSessionDetail>(`agent/sessions/${sessionId}`, auth, { signal })
+}
+
+export function renameAgentSessionRequest(auth: ShopReadProps, sessionId: number, title: string) {
+  return fetchShopJson<AgentSessionSummary>(`agent/sessions/${sessionId}`, auth, {
+    method: "PATCH",
+    payload: { title },
+  })
+}
+
+export function deleteAgentSessionRequest(auth: ShopReadProps, sessionId: number) {
+  return fetchShopJson<AgentSessionDeleteResponse>(`agent/sessions/${sessionId}`, auth, {
+    method: "DELETE",
+  })
+}
+
+export type ResearchActionHint = {
+  action_type: "promotion" | "price_change" | "restock_view"
+  sku_code: string
+  product_name?: string | null
+  label: string
+  prompt?: string | null
+  target_route?: string | null
+}
+
+export type CatalogHealthIssue = {
+  sku_code: string
+  product_name: string
+  category: string
+  status: string
+  issue_code:
+    | "negative_margin"
+    | "low_margin"
+    | "invalid_price_or_cost"
+    | "missing_inventory"
+    | "inactive_with_reserved"
+    | "missing_metadata"
+  severity: "error" | "warning"
+  title: string
+  detail: string
+  suggestion: string
+  suggested_action: "price_change" | "inventory" | "none"
+}
+
+export type ReplenishmentSuggestionItem = {
+  sku_code: string
+  product_name: string
+  category: string
+  current_price: string
+  cost_price: string
+  available_qty: number | null
+  reserved_qty: number | null
+  units_sold: number
+  daily_sales: string
+  days_of_supply: string | null
+  safety_days: number
+  recommended_restock_qty: number
+  priority: "urgent" | "recommended" | "healthy"
+  reason: string
+}
+
+export type CatalogHealthResponse = {
+  shop_id: number
+  shop_name: string
+  timezone: string
+  days: number
+  safety_days: number
+  low_stock_threshold: number
+  start_date: string
+  end_date: string
+  total_skus: number
+  active_skus: number
+  issue_count: number
+  error_issue_count: number
+  urgent_restock_count: number
+  recommended_restock_count: number
+  total_recommended_qty: number
+  issues: CatalogHealthIssue[]
+  replenishment_items: ReplenishmentSuggestionItem[]
+  methodology: string
+}
+
+export function useCatalogHealthQuery(
+  auth: ShopReadProps,
+  days: number,
+  safetyDays: number,
+  enabled: boolean,
+) {
+  return useQuery({
+    queryKey: ["shop", auth.shopId, "catalog", "health", days, safetyDays],
+    queryFn: ({ signal }) =>
+      fetchShopJson<CatalogHealthResponse>(
+        `catalog/health?days=${days}&safety_days=${safetyDays}`,
+        auth,
+        { signal },
+      ),
+    enabled,
+  })
+}

@@ -3,7 +3,7 @@
   flex-direction: column;
   height: calc(100dvh - 76px);
   min-width: 0;
-  padding: 24px 32px 32px;
+  padding: 24px clamp(24px, 2.2vw, 48px) 32px;
   color: #000;
   font-family: Inter, Helvetica, Arial, sans-serif;
 }
@@ -52,7 +52,7 @@
   display: grid;
   flex: 1;
   min-height: 0;
-  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) clamp(340px, 30%, 500px);
   align-items: start;
   gap: 16px;
 }
@@ -144,7 +144,7 @@
 
 .bubble {
   align-self: flex-end;
-  max-width: 88%;
+  max-width: min(88%, 76ch);
   margin: 0;
   padding: 9px 14px;
   border-radius: 16px 16px 4px;
@@ -598,4 +598,129 @@
   color: #52525b;
   font-size: 12px;
   font-variant-numeric: tabular-nums;
+}
+
+.actionGroup {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.earlierTurn {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-bottom: 10px;
+  border-bottom: 1px dashed #e4e4e7;
+}
+
+.replyBody {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.replyBody > span {
+  color: #52525b;
+  font-size: 13px;
+}
+
+.drawerLoading {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 20px 0;
+  color: #52525b;
+}
+
+.sessionList {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.sessionCard {
+  border: 1px solid #e4e4e7;
+  border-radius: 12px;
+  background: #fff;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  transition: border-color 0.15s ease;
+}
+
+.sessionCard:hover {
+  border-color: #000;
+}
+
+.sessionCardActive {
+  border-color: #000;
+  background: #fbfbf5;
+}
+
+.sessionSelectBtn {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sessionCardTop {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.sessionCardTop strong {
+  color: #000;
+  font-size: 14px;
+  font-weight: 550;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.sessionMeta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: #71717a;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.sessionActions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  border-top: 1px solid #f4f4f5;
+  padding-top: 6px;
+}
+
+.sessionRenameRow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.actionHintRow {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
 }

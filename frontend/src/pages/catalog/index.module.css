@@ -1,6 +1,6 @@
 .page {
   min-width: 0;
-  padding: 24px 32px 32px;
+  padding: 24px clamp(24px, 2.2vw, 48px) 32px;
   font-family: Inter, Helvetica, Arial, sans-serif;
 }
 
@@ -315,7 +315,7 @@
 
 .inventoryGrid {
   display: grid;
-  grid-template-columns: minmax(0, 1.75fr) minmax(260px, 0.9fr);
+  grid-template-columns: minmax(0, 1fr) clamp(320px, 28%, 460px);
   gap: 16px;
   align-items: start;
 }
@@ -529,4 +529,43 @@
   font-size: 15px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
+}
+
+.healthWrap {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.healthPanels {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.healthCellText {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.healthCellText strong {
+  color: #000;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.healthCellText span,
+.healthSuggestion {
+  color: #52525b;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.healthActions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  flex-wrap: wrap;
 }

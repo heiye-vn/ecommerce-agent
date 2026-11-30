@@ -1,6 +1,15 @@
-import { ArrowUpOutlined, CheckOutlined, FileTextOutlined, ThunderboltOutlined } from "@ant-design/icons"
+import {
+  ArrowUpOutlined,
+  CheckOutlined,
+  DeleteOutlined,
+  EditOutlined,
+  FileTextOutlined,
+  HistoryOutlined,
+  PlusOutlined,
+  ThunderboltOutlined,
+} from "@ant-design/icons"
 import { useQueryClient } from "@tanstack/react-query"
-import { Alert, App as AntApp, Button, Input, Spin } from "antd"
+import { Alert, App as AntApp, Button, Drawer, Empty, Input, Spin } from "antd"
 import { useEffect, useRef, useState, type FormEvent } from "react"
 import { Link, useSearchParams } from "react-router-dom"
 
@@ -9,15 +18,22 @@ import {
   cancelPriceChangeRequest,
   cancelPromotionRequest,
   cancelRefundRequest,
+  deleteAgentSessionRequest,
+  fetchAgentSessionDetail,
+  fetchAgentSessions,
+  renameAgentSessionRequest,
   submitPriceChangeRequest,
   submitPromotionRequest,
   submitRefundRequest,
+  type AgentSessionSummary,
   type KnowledgeCitationItem,
   type PriceChangeSubmitResponse,
   type PromotionSubmitResponse,
   type RefundSubmitResponse,
+  type ResearchActionHint,
 } from "../../api/queries"
 import type { ShopReadProps } from "../../auth"
+import RichMessage from "../../components/RichMessage"
 import styles from "./index.module.css"
 
 type Sales = {
@@ -130,6 +146,7 @@ type AnalyticsResearchReport = {
   data_window?: string | null
   tools_used: string[]
   tool_traces: ResearchToolTraceItem[]
+  action_hints?: ResearchActionHint[]
   isolation_notice: string
 }
 
@@ -174,6 +191,7 @@ type Failure = { kind: "expired" | "denied" | "unavailable"; message?: string }
 type Turn = { question: string; answer: Answer | null }
 const example = "查一下 SKU-001 最近 7 天销量"
 const researchExample = "帮我盘一下库存周转慢的商品，顺便看看这周哪些 SKU 卖得最好"
+const healthExample = "帮我检查当前店铺商品资料异常，顺便出一版补货建议"
 const promotionExample = "帮我看看 SKU-001 最近 7 天销量，如果库存充足，就创建一个 8 折、持续 3 天的促销。"
 const priceChangeExample = "把 SKU-001 常规售价调到 189 元，原因调整冬季常规售价"
 const orderDiagExample = "帮我看下有哪些异常订单需要处理"
@@ -189,13 +207,41 @@ function localTime(value: string) {
   return value.slice(0, 16).replace("T", " ")
 }
 
+const sessionDateTimeFormatter = new Intl.DateTimeFormat("sv-SE", {
+  timeZone: "Asia/Shanghai",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+})
+
+function formatSessionTime(value: string) {
+  const parsed = new Date(value)
+  if (Number.isNaN(parsed.getTime())) return localTime(value)
+  return sessionDateTimeFormatter.format(parsed)
+}
+
+function sessionStatusLabel(item: AgentSessionSummary) {
+  if (item.has_pending_plan) return "待确认方案"
+  if (item.awaiting_follow_up === "promotion") return "待补全促销日期"
+  if (item.awaiting_follow_up === "refund") return "待补全退款参数"
+  if (item.awaiting_follow_up === "price_change") return "待补全调价参数"
+  return null
+}
+
+function parseUrlSessionId(raw: string | null): number | null {
+  if (!raw || !/^\d+$/.test(raw)) return null
+  const num = Number(raw)
+  return Number.isSafeInteger(num) && num > 0 ? num : null
+}
+
 export default function AgentPage({ shopName, ...props }: ShopReadProps & { shopName: string }) {
   const { message: toast } = AntApp.useApp()
   const queryClient = useQueryClient()
-  const [searchParams] = useSearchParams()
+  const [searchParams, setSearchParams] = useSearchParams()
   const [message, setMessage] = useState(() => searchParams.get("q") ?? "")
-  const [turn, setTurn] = useState<Turn | null>(null)
-  const [promotionStart, setPromotionStart] = useState<Turn | null>(null)
+  const [turns, setTurns] = useState<Turn[]>([])
   const [sessionId, setSessionId] = useState<number | null>(null)
   const [sessionShopId, setSessionShopId] = useState<number | null>(null)
   const [awaitingFollowUp, setAwaitingFollowUp] = useState<"promotion" | "refund" | "price_change" | null>(null)
@@ -211,9 +257,195 @@ export default function AgentPage({ shopName, ...props }: ShopReadProps & { shop
   const [streamSteps, setStreamSteps] = useState<AgentStreamStep[]>([])
   const [streamText, setStreamText] = useState("")
   const [stoppedByUser, setStoppedByUser] = useState(false)
+
+  const [historyOpen, setHistoryOpen] = useState(false)
+  const [sessionsLoading, setSessionsLoading] = useState(false)
+  const [sessionsError, setSessionsError] = useState<string | null>(null)
+  const [sessionList, setSessionList] = useState<AgentSessionSummary[]>([])
+  const [loadingSessionDetail, setLoadingSessionDetail] = useState(false)
+  const [editingSessionId, setEditingSessionId] = useState<number | null>(null)
+  const [editingTitle, setEditingTitle] = useState("")
+  const [mutatingSessionId, setMutatingSessionId] = useState<number | null>(null)
+
   const active = useRef<AbortController | null>(null)
+  const threadRef = useRef<HTMLDivElement | null>(null)
+  const handledUrlSessionRef = useRef<number | null>(null)
 
   useEffect(() => () => active.current?.abort(), [])
+
+  // 切换店铺时收起历史抽屉与重命名态，避免残留跨店列表
+  useEffect(() => {
+    setHistoryOpen(false)
+    setSessionList([])
+    setSessionsError(null)
+    setEditingSessionId(null)
+  }, [props.shopId])
+
+  useEffect(() => {
+    const el = threadRef.current
+    if (el) {
+      el.scrollTop = el.scrollHeight
+    }
+  }, [turns.length, streamText, pending])
+
+  function applyAnswerSideEffects(answer: Answer) {
+    setSelectedCitationIdx(0)
+    if (answer.submission) {
+      setSubmission(answer.submission)
+      setRefundSubmission(null)
+      setPriceSubmission(null)
+    } else if (answer.refund_submission) {
+      setRefundSubmission(answer.refund_submission)
+      setSubmission(null)
+      setPriceSubmission(null)
+    } else if (answer.price_change_submission) {
+      setPriceSubmission(answer.price_change_submission)
+      setSubmission(null)
+      setRefundSubmission(null)
+    } else if (answer.kind !== "unsupported") {
+      setSubmission(null)
+      setRefundSubmission(null)
+      setPriceSubmission(null)
+    }
+    if (answer.kind === "promotion_clarify") {
+      setAwaitingFollowUp("promotion")
+    } else if (answer.kind === "refund_clarify") {
+      setAwaitingFollowUp("refund")
+    } else if (answer.kind === "price_change_clarify") {
+      setAwaitingFollowUp("price_change")
+    } else {
+      setAwaitingFollowUp(null)
+    }
+  }
+
+  async function restoreSession(targetSessionId: number, syncUrl: boolean) {
+    setLoadingSessionDetail(true)
+    setFailure(null)
+    setActionError(null)
+    setStoppedByUser(false)
+    setStreamSteps([])
+    setStreamText("")
+    handledUrlSessionRef.current = targetSessionId
+    try {
+      const detail = await fetchAgentSessionDetail(props, targetSessionId)
+      const restoredTurns: Turn[] = []
+      for (let i = 0; i < detail.messages.length; i += 1) {
+        const msg = detail.messages[i]
+        if (msg.role === "user") {
+          const next = detail.messages[i + 1]
+          if (next && next.role === "assistant") {
+            const ans = (next.answer as Answer | null) ?? {
+              kind: "clarify",
+              message: next.content,
+              session_id: detail.id,
+              tool_calls: 0,
+              sales: null,
+            }
+            restoredTurns.push({ question: msg.content, answer: ans })
+            i += 1
+          } else {
+            restoredTurns.push({ question: msg.content, answer: null })
+          }
+        }
+      }
+      setTurns(restoredTurns)
+      setSessionId(detail.id)
+      setSessionShopId(detail.shop_id)
+      const lastAnswer = restoredTurns[restoredTurns.length - 1]?.answer
+      if (lastAnswer) {
+        applyAnswerSideEffects(lastAnswer)
+      } else {
+        setSubmission(null)
+        setRefundSubmission(null)
+        setPriceSubmission(null)
+        setAwaitingFollowUp(detail.awaiting_follow_up)
+      }
+      if (syncUrl && searchParams.get("session") !== String(detail.id)) {
+        setSearchParams({ session: String(detail.id) }, { replace: true })
+      }
+      setHistoryOpen(false)
+    } catch (error) {
+      if (error instanceof ApiError) {
+        setFailure(
+          error.status === 401
+            ? { kind: "expired" }
+            : error.status === 403
+              ? { kind: "denied", message: error.message }
+              : { kind: "unavailable", message: error.message },
+        )
+      } else {
+        setFailure({ kind: "unavailable", message: "加载历史会话失败，请重试。" })
+      }
+    } finally {
+      setLoadingSessionDetail(false)
+    }
+  }
+
+  // 仅在 URL 明确携带 ?session=<id> 且当前尚未处于该会话上下文时自动恢复；普通打开 / 不发多余请求
+  const urlSessionParam = searchParams.get("session")
+  useEffect(() => {
+    const parsed = parseUrlSessionId(urlSessionParam)
+    if (parsed === null) {
+      handledUrlSessionRef.current = null
+      return
+    }
+    if (parsed === sessionId || parsed === handledUrlSessionRef.current) return
+    void restoreSession(parsed, false)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [urlSessionParam, props.shopId])
+
+  async function loadSessionList() {
+    setSessionsLoading(true)
+    setSessionsError(null)
+    try {
+      const items = await fetchAgentSessions(props, 30)
+      setSessionList(items)
+    } catch (error) {
+      setSessionsError(error instanceof ApiError ? error.message : "加载历史会话列表失败。")
+    } finally {
+      setSessionsLoading(false)
+    }
+  }
+
+  function openHistoryDrawer() {
+    setHistoryOpen(true)
+    void loadSessionList()
+  }
+
+  async function handleSaveRename(targetId: number) {
+    const trimmed = editingTitle.trim()
+    if (!trimmed) {
+      toast?.warning?.("会话标题不能为空")
+      return
+    }
+    setMutatingSessionId(targetId)
+    try {
+      const updated = await renameAgentSessionRequest(props, targetId, trimmed)
+      setSessionList(prev => prev.map(item => (item.id === targetId ? updated : item)))
+      setEditingSessionId(null)
+      toast?.success?.("会话标题已更新")
+    } catch (error) {
+      toast?.error?.(error instanceof ApiError ? error.message : "重命名失败")
+    } finally {
+      setMutatingSessionId(null)
+    }
+  }
+
+  async function handleDeleteSession(targetId: number) {
+    setMutatingSessionId(targetId)
+    try {
+      await deleteAgentSessionRequest(props, targetId)
+      setSessionList(prev => prev.filter(item => item.id !== targetId))
+      if (sessionId === targetId) {
+        reset()
+      }
+      toast?.success?.("已删除会话")
+    } catch (error) {
+      toast?.error?.(error instanceof ApiError ? error.message : "删除失败")
+    } finally {
+      setMutatingSessionId(null)
+    }
+  }
 
   function upsertStreamStep(nextStep: AgentStreamStep) {
     setStreamSteps(prev => {
@@ -235,9 +467,8 @@ export default function AgentPage({ shopName, ...props }: ShopReadProps & { shop
     setStoppedByUser(true)
   }
 
-  async function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault()
-    const question = message.trim()
+  async function submitQuestion(rawQuestion: string) {
+    const question = rawQuestion.trim()
     if (!question || active.current) return
     const controller = new AbortController()
     active.current = controller
@@ -247,8 +478,8 @@ export default function AgentPage({ shopName, ...props }: ShopReadProps & { shop
     setStoppedByUser(false)
     setStreamText("")
     setStreamSteps([])
-    if (awaitingFollowUp !== "promotion") setPromotionStart(null)
-    setTurn({ question, answer: null })
+    const baseTurns = turns.filter(item => item.answer !== null)
+    setTurns([...baseTurns, { question, answer: null }])
     try {
       const answer = await streamShopAgentQuery<Answer>(props, {
         signal: controller.signal,
@@ -261,50 +492,27 @@ export default function AgentPage({ shopName, ...props }: ShopReadProps & { shop
       })
       if (controller.signal.aborted) return
       const completed = { question, answer }
-      setTurn(completed)
-      setSelectedCitationIdx(0)
+      setTurns([...baseTurns, completed])
+      applyAnswerSideEffects(answer)
       if (answer.session_id) {
+        handledUrlSessionRef.current = answer.session_id
         setSessionId(answer.session_id)
         if (sessionShopId === null) setSessionShopId(props.shopId)
+        if (searchParams.get("session") !== String(answer.session_id)) {
+          setSearchParams({ session: String(answer.session_id) }, { replace: true })
+        }
       }
       if (answer.submission) {
-        setSubmission(answer.submission)
-        setRefundSubmission(null)
-        setPriceSubmission(null)
         await queryClient.invalidateQueries({ queryKey: ["shop", props.shopId, "promotions"] })
         await queryClient.invalidateQueries({ queryKey: ["shop", props.shopId, "approvals"] })
       } else if (answer.refund_submission) {
-        setRefundSubmission(answer.refund_submission)
-        setSubmission(null)
-        setPriceSubmission(null)
         await queryClient.invalidateQueries({ queryKey: ["shop", props.shopId, "refunds"] })
         await queryClient.invalidateQueries({ queryKey: ["shop", props.shopId, "orders"] })
         await queryClient.invalidateQueries({ queryKey: ["shop", props.shopId, "approvals"] })
       } else if (answer.price_change_submission) {
-        setPriceSubmission(answer.price_change_submission)
-        setSubmission(null)
-        setRefundSubmission(null)
         await queryClient.invalidateQueries({ queryKey: ["shop", props.shopId, "price-changes"] })
         await queryClient.invalidateQueries({ queryKey: ["shop", props.shopId, "catalog"] })
         await queryClient.invalidateQueries({ queryKey: ["shop", props.shopId, "approvals"] })
-      } else if (answer.kind !== "unsupported") {
-        setSubmission(null)
-        setRefundSubmission(null)
-        setPriceSubmission(null)
-      }
-      if (!answer.promotion && !answer.submission) {
-        setPromotionStart(null)
-      } else if (awaitingFollowUp !== "promotion" && answer.kind === "promotion_clarify") {
-        setPromotionStart(completed)
-      }
-      if (answer.kind === "promotion_clarify") {
-        setAwaitingFollowUp("promotion")
-      } else if (answer.kind === "refund_clarify") {
-        setAwaitingFollowUp("refund")
-      } else if (answer.kind === "price_change_clarify") {
-        setAwaitingFollowUp("price_change")
-      } else {
-        setAwaitingFollowUp(null)
       }
       setMessage("")
     } catch (error) {
@@ -324,6 +532,11 @@ export default function AgentPage({ shopName, ...props }: ShopReadProps & { shop
       active.current = null
       if (!controller.signal.aborted) setPending(false)
     }
+  }
+
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    void submitQuestion(message)
   }
 
   async function handleConfirmSubmit() {
@@ -477,9 +690,9 @@ export default function AgentPage({ shopName, ...props }: ShopReadProps & { shop
   function reset() {
     active.current?.abort()
     active.current = null
+    handledUrlSessionRef.current = null
     setPending(false)
-    setTurn(null)
-    setPromotionStart(null)
+    setTurns([])
     setSessionId(null)
     setSessionShopId(null)
     setAwaitingFollowUp(null)
@@ -493,11 +706,19 @@ export default function AgentPage({ shopName, ...props }: ShopReadProps & { shop
     setActionError(null)
     setMessage("")
     setFailure(null)
+    if (searchParams.has("session")) {
+      const nextParams = new URLSearchParams(searchParams)
+      nextParams.delete("session")
+      setSearchParams(nextParams, { replace: true })
+    }
   }
 
-  const answer = turn?.answer
-  const sales = answer ? answer.sales : awaitingFollowUp === "promotion" ? promotionStart?.answer?.sales : null
-  const promotion = answer ? answer.promotion : awaitingFollowUp === "promotion" ? promotionStart?.answer?.promotion : null
+  const turn = turns[turns.length - 1] ?? null
+  const earlierTurns = turns.slice(0, -1)
+  const previousTurn = earlierTurns[earlierTurns.length - 1] ?? null
+  const answer = turn?.answer ?? null
+  const sales = answer ? answer.sales : awaitingFollowUp === "promotion" ? previousTurn?.answer?.sales ?? null : null
+  const promotion = answer ? answer.promotion : awaitingFollowUp === "promotion" ? previousTurn?.answer?.promotion ?? null : null
   const refundPreview = answer?.refund ?? null
   const pricePreview = answer?.price_change ?? null
   const orderResult = answer?.order_result ?? null
@@ -508,7 +729,6 @@ export default function AgentPage({ shopName, ...props }: ShopReadProps & { shop
   const awaitingDate = answer?.kind === "promotion_clarify"
   const awaitingRefundDetails = answer?.kind === "refund_clarify"
   const awaitingPriceDetails = answer?.kind === "price_change_clarify"
-  const showEarlierTurn = promotionStart && promotionStart !== turn && (awaitingFollowUp === "promotion" || answer?.promotion)
   const crossShopActive = sessionId !== null && sessionShopId !== null && sessionShopId !== props.shopId
   const riskWarnings = promotion?.risk_warnings ?? []
   const canConfirmPreview = Boolean(
@@ -579,7 +799,10 @@ export default function AgentPage({ shopName, ...props }: ShopReadProps & { shop
     <h1>Agent 对话</h1>
     <div className={styles.pageActions}>
       <p className={styles.summary}>用自然语言查询业务数据、检索运营规则，或生成促销、调价与退款方案提交人工审批。</p>
-      {turn && <Button onClick={reset} disabled={pending}>新建会话</Button>}
+      <div className={styles.actionGroup}>
+        <Button icon={<HistoryOutlined />} onClick={openHistoryDrawer} disabled={pending}>历史会话</Button>
+        {turns.length > 0 && <Button icon={<PlusOutlined />} onClick={reset} disabled={pending}>新建会话</Button>}
+      </div>
     </div>
 
     <div className={styles.grid}>
@@ -589,7 +812,16 @@ export default function AgentPage({ shopName, ...props }: ShopReadProps & { shop
             <p>当前店铺 · {shopName}</p></div>
           <span className={styles.pill}>{headerBadge}</span>
         </header>
-        <div className={styles.thread}>
+        <div ref={threadRef} className={styles.thread}>
+          {loadingSessionDetail && (
+            <div className={styles.streamBanner} role="status">
+              <Spin size="small" />
+              <div>
+                <strong>正在恢复历史会话</strong>
+                <span>同步多轮对话记录与方案快照…</span>
+              </div>
+            </div>
+          )}
           {crossShopActive && (
             <Alert
               type="warning"
@@ -599,11 +831,12 @@ export default function AgentPage({ shopName, ...props }: ShopReadProps & { shop
               action={<Button size="small" onClick={reset}>新建当前店铺会话</Button>}
             />
           )}
-          {!turn && <div className={styles.welcome}>
+          {!turn && !loadingSessionDetail && <div className={styles.welcome}>
             <p>输入商品 SKU、订单号、运营规则问题或售后需求，或从下面的示例开始。</p>
             <div className={styles.examples}>
               <Button onClick={() => setMessage(example)}>{example}</Button>
               <Button onClick={() => setMessage(researchExample)}>试用周转与热销分析</Button>
+              <Button onClick={() => setMessage(healthExample)}>商品资料巡检与补货建议</Button>
               <Button onClick={() => setMessage(promotionExample)}>试用促销方案预览</Button>
               <Button onClick={() => setMessage(priceChangeExample)}>试用商品调价方案</Button>
               <Button onClick={() => setMessage(orderDiagExample)}>查询异常订单</Button>
@@ -611,18 +844,28 @@ export default function AgentPage({ shopName, ...props }: ShopReadProps & { shop
               <Button onClick={() => setMessage(knowledgeExample)}>试用规则问答（售价变更复核）</Button>
             </div>
           </div>}
-          {showEarlierTurn && <>
-            <p className={styles.bubble}>{promotionStart.question}</p>
-            <p className={styles.earlierReply}>{promotionStart.answer?.message}</p>
-          </>}
+          {earlierTurns.map((item, idx) => (
+            <div key={`earlier-${idx}`} className={styles.earlierTurn}>
+              <p className={styles.bubble}>{item.question}</p>
+              {item.answer && (
+                <div className={styles.reply}>
+                  <span className={styles.agentIcon} aria-hidden="true"><ThunderboltOutlined /></span>
+                  <div className={styles.replyBody}>
+                    <span>运营 Agent</span>
+                    <RichMessage text={item.answer.message} />
+                  </div>
+                </div>
+              )}
+            </div>
+          ))}
           {turn && <p className={styles.bubble}>{turn.question}</p>}
           {pending && (
             <div className={styles.streamReply} role="status">
               <div className={styles.reply}>
                 <span className={styles.agentIcon} aria-hidden="true"><ThunderboltOutlined /></span>
-                <div>
+                <div className={styles.replyBody}>
                   <span>运营 Agent</span>
-                  <p>{streamText || "已确认店铺与请求，正在按口径调用只读工具分析…"}</p>
+                  <RichMessage text={streamText || "已确认店铺与请求，正在按口径调用只读工具分析…"} />
                 </div>
               </div>
               <div className={styles.streamBanner}>
@@ -646,11 +889,21 @@ export default function AgentPage({ shopName, ...props }: ShopReadProps & { shop
             action={<Button onClick={props.onSignIn}>重新登录</Button>} />}
           {failure?.kind === "denied" && <Alert type="warning" showIcon message="没有权限查询当前店铺"
             description={failure.message || "如需访问，请联系组织管理员。"} />}
-          {failure?.kind === "unavailable" && <Alert type="error" showIcon message="暂时无法完成查询" description="问题已保留，可再次发送。" />}
+          {failure?.kind === "unavailable" && (
+            <Alert
+              type="error"
+              showIcon
+              message="暂时无法完成查询"
+              description={failure.message ? `${failure.message} 问题已保留，可再次发送。` : "问题已保留，可再次发送。"}
+            />
+          )}
           {actionError && <Alert type="error" showIcon message={actionError} />}
           {answer && <div className={styles.reply} role="status">
             <span className={styles.agentIcon} aria-hidden="true"><ThunderboltOutlined /></span>
-            <div><span>运营 Agent</span><p>{answer.message}</p></div>
+            <div className={styles.replyBody}>
+              <span>运营 Agent</span>
+              <RichMessage text={answer.message} />
+            </div>
           </div>}
           {awaitingDate && <Alert type="warning" showIcon message="还缺开始日期"
             description="可输入“11 月 22 日开始”或完整日期，例如 2026-11-22。" />}
@@ -938,6 +1191,34 @@ export default function AgentPage({ shopName, ...props }: ShopReadProps & { shop
                       </ul>
                     </div>
                   )}
+                  {researchReport.action_hints && researchReport.action_hints.length > 0 && (
+                    <div className={styles.actionHintRow} role="group" aria-label="快捷行动草案">
+                      {researchReport.action_hints.map((hint, idx) => (
+                        hint.action_type === "restock_view" && hint.target_route ? (
+                          <Link
+                            key={`${hint.action_type}-${hint.sku_code}-${idx}`}
+                            className={styles.inlineLink}
+                            to={hint.target_route}
+                          >
+                            {hint.label}
+                          </Link>
+                        ) : (
+                          <Button
+                            key={`${hint.action_type}-${hint.sku_code}-${idx}`}
+                            size="small"
+                            disabled={pending || crossShopActive}
+                            onClick={() => {
+                              if (hint.prompt) {
+                                void submitQuestion(hint.prompt)
+                              }
+                            }}
+                          >
+                            {hint.label}
+                          </Button>
+                        )
+                      ))}
+                    </div>
+                  )}
                   {researchReport.tool_traces.length > 0 && (
                     <div className={styles.tracePills}>
                       {researchReport.tool_traces.map((trace, idx) => (
@@ -1213,5 +1494,126 @@ export default function AgentPage({ shopName, ...props }: ShopReadProps & { shop
         )}
       </div>
     </div>
+
+    <Drawer
+      title={`历史会话 · ${shopName}`}
+      placement="right"
+      width={440}
+      open={historyOpen}
+      onClose={() => {
+        setHistoryOpen(false)
+        setEditingSessionId(null)
+      }}
+      extra={
+        <Button
+          size="small"
+          icon={<PlusOutlined />}
+          onClick={() => {
+            reset()
+            setHistoryOpen(false)
+          }}
+        >
+          新建会话
+        </Button>
+      }
+    >
+      {sessionsError && <Alert type="error" showIcon message={sessionsError} style={{ marginBottom: 12 }} />}
+      {sessionsLoading ? (
+        <div className={styles.drawerLoading}>
+          <Spin size="small" />
+          <span>正在加载历史会话…</span>
+        </div>
+      ) : sessionList.length === 0 ? (
+        <Empty description="当前店铺暂无历史会话" image={Empty.PRESENTED_IMAGE_SIMPLE} />
+      ) : (
+        <ul className={styles.sessionList}>
+          {sessionList.map(item => {
+            const isActive = item.id === sessionId
+            const statusText = sessionStatusLabel(item)
+            const isEditing = editingSessionId === item.id
+            const isMutating = mutatingSessionId === item.id
+            return (
+              <li
+                key={item.id}
+                className={`${styles.sessionCard} ${isActive ? styles.sessionCardActive : ""}`}
+              >
+                {isEditing ? (
+                  <div className={styles.sessionRenameRow}>
+                    <Input
+                      aria-label="编辑会话标题"
+                      value={editingTitle}
+                      maxLength={100}
+                      disabled={isMutating}
+                      onChange={e => setEditingTitle(e.target.value)}
+                      onPressEnter={() => { void handleSaveRename(item.id) }}
+                    />
+                    <Button
+                      size="small"
+                      type="primary"
+                      aria-label="保存"
+                      loading={isMutating}
+                      onClick={() => { void handleSaveRename(item.id) }}
+                    >
+                      保存
+                    </Button>
+                    <Button
+                      size="small"
+                      aria-label="取消"
+                      disabled={isMutating}
+                      onClick={() => setEditingSessionId(null)}
+                    >
+                      取消
+                    </Button>
+                  </div>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      className={styles.sessionSelectBtn}
+                      onClick={() => { void restoreSession(item.id, true) }}
+                    >
+                      <div className={styles.sessionCardTop}>
+                        <strong>{item.title}</strong>
+                        {statusText && <span className={styles.pill}>{statusText}</span>}
+                      </div>
+                      <div className={styles.sessionMeta}>
+                        <span>{item.message_count} 条消息</span>
+                        <span>更新于 {formatSessionTime(item.updated_at)}</span>
+                      </div>
+                    </button>
+                    <div className={styles.sessionActions}>
+                      <Button
+                        size="small"
+                        type="text"
+                        icon={<EditOutlined />}
+                        aria-label={`重命名会话 ${item.title}`}
+                        disabled={isMutating}
+                        onClick={() => {
+                          setEditingSessionId(item.id)
+                          setEditingTitle(item.title)
+                        }}
+                      >
+                        重命名
+                      </Button>
+                      <Button
+                        size="small"
+                        type="text"
+                        danger
+                        icon={<DeleteOutlined />}
+                        aria-label={`删除会话 ${item.title}`}
+                        loading={isMutating}
+                        onClick={() => { void handleDeleteSession(item.id) }}
+                      >
+                        删除
+                      </Button>
+                    </div>
+                  </>
+                )}
+              </li>
+            )
+          })}
+        </ul>
+      )}
+    </Drawer>
   </main>
 }
