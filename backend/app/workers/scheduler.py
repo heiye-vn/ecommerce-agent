@@ -33,7 +33,7 @@ async def scan_due_promotions(
         ).all()
 
         for promotion, organization_id, timezone_name in rows:
-            business_now = clock.now(timezone_name)
+            business_now = await clock.resolve_now(session, timezone_name)
             business_day = business_now.date()
 
             if promotion.status == "scheduled" and promotion.starts_at <= business_now:

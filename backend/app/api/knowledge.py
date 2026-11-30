@@ -97,6 +97,7 @@ async def search_knowledge_documents(
     payload: KnowledgeSearchRequest,
     shop: AuthorizedShop,
     session: Database,
+    session_factory: SessionFactory,
     settings: AppConfig,
 ) -> KnowledgeSearchResponse:
     return await knowledge_service.search_knowledge_base(
@@ -110,4 +111,6 @@ async def search_knowledge_documents(
         embedding_model=settings.dashscope_embedding_model,
         embedding_dim=settings.dashscope_embedding_dimensions,
         top_n=payload.top_n,
+        fault_session_factory=session_factory,
+        sandbox_mode=settings.sandbox_mode,
     )

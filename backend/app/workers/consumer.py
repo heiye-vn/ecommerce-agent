@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.clock import BusinessClock
 from app.core.config import AppSettings
 from app.core.db import create_database_engine, create_session_factory
+from app.core.telemetry import bind_trace_id, reset_trace_id
 from app.services.jobs import (
     FaultInjector,
     TransientJobError,
@@ -20,6 +21,7 @@ from app.services.jobs import (
     record_job_dead_letter,
     record_job_transient_failure,
 )
+from app.services.sandbox import consume_worker_fault_rule
 from app.workers.topology import TopologyConfig, connect_rabbitmq, declare_topology
 
 logger = logging.getLogger(__name__)
@@ -71,75 +73,95 @@ async def handle_incoming_message(
         await message.reject(requeue=False)
         return "malformed"
 
+    trace_token = bind_trace_id(
+        payload.get("trace_id") if isinstance(payload.get("trace_id"), str) else None
+    )
     try:
-        async with session_factory.begin() as session:
-            status, _msg = await execute_job_in_transaction(
-                session,
-                job_id=job_id,
-                clock=clock,
-                fault_injector=fault_injector,
-            )
-    except Exception as exc:
-        error_text = _format_error_message(exc)
-        if classify_job_error(exc) == "transient":
-            logger.warning(
-                "Transient job error encountered: job_id=%s error=%s",
+        active_fault_injector = fault_injector
+        if active_fault_injector is None:
+            scenario = await consume_worker_fault_rule(session_factory, job_id=job_id)
+            if scenario == "worker_transient_error":
+                def _raise_transient(_job: Any) -> None:
+                    raise TransientJobError("沙箱注入：Worker 暂态故障（模拟依赖超时）")
+
+                active_fault_injector = _raise_transient
+            elif scenario == "worker_non_retryable_error":
+                def _raise_fatal(_job: Any) -> None:
+                    raise RuntimeError("沙箱注入：Worker 不可恢复异常")
+
+                active_fault_injector = _raise_fatal
+
+        try:
+            async with session_factory.begin() as session:
+                status, _msg = await execute_job_in_transaction(
+                    session,
+                    job_id=job_id,
+                    clock=clock,
+                    fault_injector=active_fault_injector,
+                )
+        except Exception as exc:
+            error_text = _format_error_message(exc)
+            if classify_job_error(exc) == "transient":
+                logger.warning(
+                    "Transient job error encountered: job_id=%s error=%s",
+                    job_id,
+                    error_text,
+                )
+                try:
+                    async with session_factory.begin() as failure_session:
+                        outcome = await record_job_transient_failure(
+                            failure_session,
+                            job_id=job_id,
+                            error_message=error_text,
+                            backoff_base_seconds=backoff_base_seconds,
+                        )
+                except Exception:
+                    logger.exception(
+                        "Failed to persist transient failure; requeuing message_id=%s job_id=%s",
+                        message.message_id,
+                        job_id,
+                    )
+                    await message.nack(requeue=True)
+                    return "requeued"
+
+                if outcome == "retrying":
+                    await message.ack()
+                    return "retrying"
+                await message.reject(requeue=False)
+                return "dead_lettered"
+
+            logger.exception(
+                "Non-retryable job error, routing to DLQ: job_id=%s error=%s",
                 job_id,
                 error_text,
             )
             try:
                 async with session_factory.begin() as failure_session:
-                    outcome = await record_job_transient_failure(
+                    await record_job_dead_letter(
                         failure_session,
                         job_id=job_id,
                         error_message=error_text,
-                        backoff_base_seconds=backoff_base_seconds,
+                        classification="non_retryable",
                     )
             except Exception:
                 logger.exception(
-                    "Failed to persist transient failure; requeuing message_id=%s job_id=%s",
+                    "Failed to persist dead-letter state before rejecting message_id=%s job_id=%s",
                     message.message_id,
                     job_id,
                 )
-                await message.nack(requeue=True)
-                return "requeued"
-
-            if outcome == "retrying":
-                await message.ack()
-                return "retrying"
             await message.reject(requeue=False)
             return "dead_lettered"
 
-        logger.exception(
-            "Non-retryable job error, routing to DLQ: job_id=%s error=%s",
-            job_id,
-            error_text,
-        )
-        try:
-            async with session_factory.begin() as failure_session:
-                await record_job_dead_letter(
-                    failure_session,
-                    job_id=job_id,
-                    error_message=error_text,
-                    classification="non_retryable",
-                )
-        except Exception:
-            logger.exception(
-                "Failed to persist dead-letter state before rejecting message_id=%s job_id=%s",
-                message.message_id,
-                job_id,
-            )
-        await message.reject(requeue=False)
-        return "dead_lettered"
+        if after_commit_hook is not None:
+            hook_result = after_commit_hook(message)
+            if inspect.isawaitable(hook_result):
+                await hook_result
+            return "after_commit_hook"
 
-    if after_commit_hook is not None:
-        hook_result = after_commit_hook(message)
-        if inspect.isawaitable(hook_result):
-            await hook_result
-        return "after_commit_hook"
-
-    await message.ack()
-    return status
+        await message.ack()
+        return status
+    finally:
+        reset_trace_id(trace_token)
 
 
 async def consume_queue(

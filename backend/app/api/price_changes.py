@@ -47,13 +47,14 @@ async def create_price_change(
     clock: Clock,
     idempotency_key: IdempotencyHeader = None,
 ) -> PriceChangeSubmitResponse:
+    business_day = await clock.resolve_business_date(session, shop.timezone)
     return await price_change_service.submit_price_change(
         session,
         organization_id=shop.organization_id,
         shop_id=shop.id,
         shop_name=shop.name,
         actor_id=shop.user_id,
-        business_day=clock.business_date(shop.timezone),
+        business_day=business_day,
         payload=payload,
         idempotency_key=idempotency_key,
     )

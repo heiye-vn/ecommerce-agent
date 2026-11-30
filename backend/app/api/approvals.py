@@ -58,6 +58,7 @@ async def approve_approval(
     approval_id: Annotated[int, Path(gt=0, le=2_147_483_647)],
     payload: ApprovalDecisionRequest | None = None,
 ) -> ApprovalDecisionResponse:
+    business_now = await clock.resolve_now(session, shop.timezone)
     return await approval_service.decide_approval(
         session,
         organization_id=shop.organization_id,
@@ -67,7 +68,7 @@ async def approve_approval(
         actor_roles=shop.roles,
         decision="approve",
         comment=payload.comment if payload else None,
-        business_now=clock.now(shop.timezone),
+        business_now=business_now,
         execute_schedule=settings.async_execution_mode == "inline",
     )
 
@@ -80,6 +81,7 @@ async def reject_approval(
     clock: Clock,
     approval_id: Annotated[int, Path(gt=0, le=2_147_483_647)],
 ) -> ApprovalDecisionResponse:
+    business_now = await clock.resolve_now(session, shop.timezone)
     return await approval_service.decide_approval(
         session,
         organization_id=shop.organization_id,
@@ -89,5 +91,5 @@ async def reject_approval(
         actor_roles=shop.roles,
         decision="reject",
         comment=payload.comment,
-        business_now=clock.now(shop.timezone),
+        business_now=business_now,
     )

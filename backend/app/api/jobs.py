@@ -38,13 +38,14 @@ async def retry_job(
     clock: Clock,
     job_id: Annotated[int, Path(gt=0, le=2_147_483_647)],
 ) -> JobRetryResponse:
+    business_now = await clock.resolve_now(session, shop.timezone)
     detail = await job_service.retry_dead_letter_job(
         session,
         organization_id=shop.organization_id,
         shop_id=shop.id,
         job_id=job_id,
         actor_id=shop.user_id,
-        business_now=clock.now(shop.timezone),
+        business_now=business_now,
     )
     return JobRetryResponse(
         job=detail,

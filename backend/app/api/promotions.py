@@ -32,6 +32,7 @@ async def create_promotion(
     clock: Clock,
     idempotency_key: IdempotencyHeader = None,
 ) -> PromotionSubmitResponse:
+    business_day = await clock.resolve_business_date(session, shop.timezone)
     return await promotion_service.submit_promotion(
         session,
         organization_id=shop.organization_id,
@@ -39,7 +40,7 @@ async def create_promotion(
         shop_name=shop.name,
         timezone_name=shop.timezone,
         actor_id=shop.user_id,
-        business_day=clock.business_date(shop.timezone),
+        business_day=business_day,
         payload=payload,
         idempotency_key=idempotency_key,
     )
@@ -95,6 +96,7 @@ async def revise_promotion_route(
     promotion_id: Annotated[int, Path(gt=0, le=2_147_483_647)],
     idempotency_key: IdempotencyHeader = None,
 ) -> PromotionSubmitResponse:
+    business_day = await clock.resolve_business_date(session, shop.timezone)
     return await promotion_service.revise_promotion(
         session,
         organization_id=shop.organization_id,
@@ -103,7 +105,7 @@ async def revise_promotion_route(
         timezone_name=shop.timezone,
         promotion_id=promotion_id,
         actor_id=shop.user_id,
-        business_day=clock.business_date(shop.timezone),
+        business_day=business_day,
         payload=payload,
         idempotency_key=idempotency_key,
     )

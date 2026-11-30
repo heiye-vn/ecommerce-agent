@@ -11,7 +11,7 @@ from app.agent.rag.embeddings import (
     EmbeddingClient,
     EmbeddingUnavailableError,
 )
-from app.agent.rag.rerank import DashScopeRerankClient, RerankClient
+from app.agent.rag.rerank import DashScopeRerankClient, RerankClient, RerankOutcome
 from app.agent.rag.retriever import (
     DEFAULT_SCOPE_ROLES,
     hybrid_retrieve,
@@ -33,6 +33,25 @@ from app.schemas.knowledge import (
     VisibilityScope,
 )
 from app.services.audit import write_audit_log
+from app.services.sandbox import consume_rerank_fault_rule
+
+
+class _TimeoutFaultRerankClient:
+    """沙箱注入 Rerank 超时降级时使用的兜底客户端，触发 RRF 原始排序。"""
+
+    async def rerank(
+        self,
+        query: str,
+        documents: Sequence[str],
+        *,
+        top_n: int,
+    ) -> RerankOutcome:
+        return RerankOutcome(
+            items=[],
+            model_name="sandbox-fault-timeout",
+            degraded=True,
+            error="沙箱注入：Rerank 超时降级",
+        )
 
 
 def build_embedding_client(settings: AppSettings) -> DashScopeEmbeddingClient:
@@ -506,7 +525,16 @@ async def search_knowledge_base(
     embedding_model: str,
     embedding_dim: int,
     top_n: int = 4,
+    fault_session_factory: async_sessionmaker[AsyncSession] | None = None,
+    sandbox_mode: bool = False,
 ) -> KnowledgeSearchResponse:
+    active_rerank_client: RerankClient | None = rerank_client
+    if sandbox_mode and fault_session_factory is not None:
+        if await consume_rerank_fault_rule(
+            fault_session_factory, organization_id=organization_id, shop_id=shop_id
+        ):
+            active_rerank_client = _TimeoutFaultRerankClient()
+
     outcome = await hybrid_retrieve(
         session,
         organization_id=organization_id,
@@ -514,7 +542,7 @@ async def search_knowledge_base(
         actor_roles=actor_roles,
         query=query,
         embedding_client=embedding_client,
-        rerank_client=rerank_client,
+        rerank_client=active_rerank_client,
         embedding_model=embedding_model,
         embedding_dim=embedding_dim,
         top_n=top_n,

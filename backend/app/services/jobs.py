@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.clock import DEFAULT_SHOP_TIMEZONE, BusinessClock
 from app.core.errors import AppError
+from app.core.telemetry import get_trace_id
 from app.models import Job, OutboxEvent, PriceChangeRequest, Promotion, Refund, Role, Shop
 from app.schemas.jobs import JobDetail, JobStatus, JobSummary, JobTab, JobType
 from app.services.approval_registry import get_approval_handler
@@ -67,6 +68,8 @@ def _build_outbox_event(
     }
     if attempt is not None:
         payload["attempt"] = attempt
+    if job.trace_id:
+        payload["trace_id"] = job.trace_id
     return OutboxEvent(
         event_id=f"evt-{uuid4().hex}",
         organization_id=organization_id,
@@ -106,6 +109,7 @@ async def enqueue_job_with_outbox(
         return existing, False
 
     job_no = await next_job_no(session, shop_id, business_day)
+    current_trace_id = get_trace_id()
     inserted_id = await session.scalar(
         insert(Job)
         .values(
@@ -118,6 +122,7 @@ async def enqueue_job_with_outbox(
             resource_id=resource_id,
             resource_version=resource_version,
             idempotency_key=idempotency_key,
+            trace_id=current_trace_id,
             payload=payload,
             max_attempts=max_attempts,
         )
@@ -215,7 +220,7 @@ async def execute_job_in_transaction(
         shop_tz = (
             await session.scalar(select(Shop.timezone).where(Shop.id == job.shop_id))
         ) or DEFAULT_SHOP_TIMEZONE
-        resolved_now = (clock or BusinessClock()).now(shop_tz)
+        resolved_now = await (clock or BusinessClock()).resolve_now(session, shop_tz)
 
     return await run_loaded_job(
         session,
@@ -396,6 +401,9 @@ async def retry_dead_letter_job(
     job.finished_at = None
     job.available_at = now
     job.result_json = None
+    active_trace_id = get_trace_id()
+    if active_trace_id:
+        job.trace_id = active_trace_id
     session.add(_build_outbox_event(organization_id=organization_id, shop_id=shop_id, job=job))
 
     await write_audit_log(

@@ -22,7 +22,7 @@ async def analytics_overview(
     days: Annotated[int, Query(ge=1, le=30)] = 7,
     as_of: Annotated[date | None, Query()] = None,
 ) -> AnalyticsOverviewResponse:
-    target_date = as_of or clock.business_date(shop.timezone)
+    target_date = as_of or await clock.resolve_business_date(session, shop.timezone)
     return await analytics_service.get_analytics_overview(
         session, shop_id=shop.id, as_of=target_date, days=days
     )
@@ -35,9 +35,9 @@ async def analytics_daily_report(
     clock: Clock,
     report_date: Annotated[date | None, Query()] = None,
 ) -> DailyReportResponse:
-    default_date = clock.business_date(shop.timezone) - timedelta(days=1)
+    resolved_date = report_date or (await clock.resolve_business_date(session, shop.timezone) - timedelta(days=1))
     return await analytics_service.get_daily_report(
-        session, shop_id=shop.id, report_date=report_date or default_date
+        session, shop_id=shop.id, report_date=resolved_date
     )
 
 
@@ -49,7 +49,7 @@ async def analytics_inventory_turnover(
     days: Annotated[int, Query(ge=1, le=30)] = 7,
     as_of: Annotated[date | None, Query()] = None,
 ) -> InventoryTurnoverResponse:
-    target_date = as_of or clock.business_date(shop.timezone)
+    target_date = as_of or await clock.resolve_business_date(session, shop.timezone)
     return await analytics_service.get_inventory_turnover(
         session, shop_id=shop.id, as_of=target_date, days=days
     )
