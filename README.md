@@ -9,7 +9,7 @@ CommerceAgent 是一个仅面向桌面端的可控执行型电商运营 Agent �
 
 ## 项目状态
 
-当前仓库已完成**阶段 5（阶段 5A 调价审批与经营分析 + 阶段 5B 知识库 `pgvector` 混合检索与百炼重排）**核心开发，包含：
+当前仓库已完成**阶段 0–6 全闭环开发（含阶段 6A Agent 多步只读研究与 SSE 流式评测 + 阶段 6B 系统管理收官、动态业务时钟、持久化故障模拟、全链路 `trace_id` 追踪与容器化一键部署）**，包含：
 
 - 产品定位、业务规则、核心表结构与分阶段计划的[产品设计](docs/product-design.md)。
 - [各阶段实施计划与交付验证报告](docs/deliverables/)。
@@ -27,9 +27,9 @@ CommerceAgent 是一个仅面向桌面端的可控执行型电商运营 Agent �
 - **阶段 4**：退款售后闭环（`refunds` 并发互斥、审批快照裁决、Outbox + RabbitMQ `commerce.jobs.refund` 异步执行、二次实时复核、DLQ 死信恢复与撤回）、库存并发控制与不可变流水（行级 `FOR UPDATE` + `expected_version` 乐观锁 + `Idempotency-Key`、SKU 低库存预警）、订单售后 Agent（只读查单/异常诊断/多轮追问/`confirm_plan` 幂等送审）及桌面端配套工作台。
 - **阶段 5A**：调价审批执行闭环（`price_change_requests` 同 SKU 并发互斥、成本底线/未调价拦截、Outbox + RabbitMQ `commerce.jobs.price_change` 异步执行、二次实时复核原价防漂移、不可变 `price_histories` 追加与撤回/死信恢复）、调价 Agent 缺参追问与 `confirm_plan` 幂等送审、经营分析（概览含客单价、完整自然日日报、件数口径库存周转）与促销活动复盘 API，以及接入 Apache ECharts 的调价/分析/活动复盘桌面端工作台。
 - **阶段 5B**：知识库管理与 RAG 混合检索闭环（`knowledge_documents` / `knowledge_chunks` + PostgreSQL `pgvector` 1024 维向量检索 + 词法 `TSVECTOR` GIN 检索 + RRF 融合 + 阿里百炼 `qwen3.7-text-embedding-flash` & `qwen3.7-text-rerank` 精排及超时降级）、前置组织/店铺/角色与当前已索引版本隔离、Agent 规则问答引用来源与只读隔离声明，以及桌面端知识库管理页（`/knowledge`）与引用预览面板。
+- **阶段 6A（Agent 智能升级与评测）**：受控 8 工具多步只读研究子图（`analytics_research` 覆盖 7/30 天排行、库存周转、清仓建议、日报与活动复盘）、`POST /api/shops/{shop_id}/agent/query/stream` SSE 流式响应链路与前端「停止生成」/「只读查询进度」步骤卡、32 条黄金评测集（[cases.json](backend/tests/agent/eval/cases.json)）与离线 CI + 在线双渠道评测脚本（`scripts/eval_agent.py`）。
+- **阶段 6B（系统管理收官与容器部署）**：`0011` 迁移与全链路 `trace_id`（`HTTP → AgentTask → Job → OutboxEvent → Consumer → AuditLog`）、跨进程动态沙箱时钟（`sandbox_runtime_state`）与持久化故障注入（`sandbox_fault_rules` 覆盖 Worker 暂态/不可恢复异常与 Rerank 降级）、组织管理员（`admin.demo`）与系统管理最后 3 个工作台（`/permissions`、`/audit`、`/sandbox`）、侧栏左下角「本地业务沙箱」状态卡，以及 `Dockerfile` / `nginx.conf` / `docker-compose.yml` 全栈编排。
 - PostgreSQL(pgvector)、Redis 与 RabbitMQ 的本地 Compose 编排。
-
-故障模拟、评测、部署与演示优化（阶段 6）将在后续按计划推进。
 
 ## 核心设计
 
@@ -58,7 +58,7 @@ CommerceAgent 是一个仅面向桌面端的可控执行型电商运营 Agent �
 2. **阶段 2**：促销、审批、幂等、审计和基础 Agent 闭环。
 3. **阶段 3**：可靠异步任务、重试、补偿与通知。
 4. **阶段 4–5**：退款、调价、经营分析、知识库与活动复盘。
-5. **阶段 6**：故障模拟、评测、部署与演示优化。
+5. **阶段 6**：Agent 多步只读编排与 SSE 流式评测、沙箱故障模拟、全链路可观测与一键容器化部署。
 
 首版重点先完成促销闭环：运营输入、Agent 追问、方案生成、人工审批、执行复核、排期和审计。业务数据使用合成数据初始化到 PostgreSQL，不连接真实店铺、支付或物流。
 
@@ -111,20 +111,36 @@ docker compose up -d
 | 前端开发服务 | `7630` |
 | 前端预览服务 | `7631` |
 
-3. 迁移数据库、初始化演示账号并启动后端：
+3. 迁移数据库、初始化全量演示账号与沙箱数据（或使用一键入口 `scripts.seed_all`）：
 
 ```bash
 cd backend
 uv sync
 uv run alembic upgrade head
-uv run python -m scripts.seed
-uv run python -m scripts.seed_catalog
-uv run python -m scripts.seed_stage2   # 可选：初始化阶段 2 促销与审批演示数据
-uv run python -m scripts.seed_stage4   # 可选：初始化阶段 4 低库存预警与异常订单演练数据
-uv run python -m scripts.seed_stage5a   # 可选：初始化阶段 5A 多日经营分析、活动复盘与调价历史演练数据
-uv run python -m scripts.seed_stage5b   # 可选：初始化阶段 5B 知识库 5 份规则文档与 1024 维百炼向量
+uv run python -m scripts.seed_all       # 幂等初始化 ops.demo / approver.demo / admin.demo 与全阶段沙箱数据
 uv run uvicorn app.main:app --host 127.0.0.1 --port 7620
 ```
+
+如需分步初始化，也可依次执行 `scripts.seed`、`scripts.seed_catalog`、`scripts.seed_stage2`、`scripts.seed_stage4`、`scripts.seed_stage5a`、`scripts.seed_stage5b` 与 `scripts.seed_stage6`。
+
+### 一键全栈容器化部署（Docker Compose `full` profile）
+
+确认已准备好 `.env`（可由 `.env.example` 复制）且宿主 `7600–7603`、`7620`、`7630` 端口未被本机开发进程占用后，一条命令即可拉起数据库、自动迁移与全量种子、Backend API、3 个 Worker 进程与 Nginx SSE 反代前端：
+
+```bash
+docker compose --profile full up -d --build
+```
+
+- 前端入口：<http://localhost:7630>（Nginx 已针对 `/api/shops/*/agent/query/stream` 关闭缓冲并透传 `X-Trace-Id`）
+- 后端就绪检查：<http://localhost:7620/api/health/ready>
+- 停止全栈容器（保留数据库卷）：`docker compose --profile full down`
+
+### 端到端演示剧本（`ops.demo` / `approver.demo` / `admin.demo`）
+
+1. **Agent 多步研究与 SSE**：登录 `ops.demo`，在「Agent 对话」试用「帮我盘一下库存周转慢的商品，顺便看看这周哪些 SKU 卖得最好」，观察流式进度卡、结构化事实/建议与耗时轨迹。
+2. **高风险闭环**：发起促销/调价/退款预览并确认提交审批 → 切换 `approver.demo` 在「审批中心」批准 → 在「任务中心」查看任务执行结果。
+3. **沙箱故障注入与动态时钟**：登录 `admin.demo` 进入「沙箱管理」，注入 `worker_transient_error` 验证 3 次重试进死信队列并人工恢复；或点击「推进 1 天」驱动 Scheduler 自动激活/结束排期促销。
+4. **全链路 Trace 排查**：在「审计与调用记录」页使用任意 `Trace ID` 串联同一请求贯穿 HTTP、Agent 调用与业务审计的变更前后 Diff。
 
 初始化命令只允许连接本机 `7600` 端口的 `commerce_agent` 数据库，只为 `ops.demo` 分配「轻食旗舰店」的运营角色。初始密码保存在仓库根目录被 Git 忽略的 `.env.demo-login` 中。重复执行不会重置已有账号的密码。
 
