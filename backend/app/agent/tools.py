@@ -26,7 +26,7 @@ from app.schemas.analytics import (
     InventoryTurnoverResponse,
     PromotionReviewResponse,
 )
-from app.schemas.catalog import CatalogSku
+from app.schemas.catalog import CatalogHealthResponse, CatalogSku
 from app.schemas.orders import SkuSales
 from app.schemas.price_changes import PriceChangeCreateRequest, PriceChangeSubmitResponse
 from app.schemas.promotions import PromotionCreateRequest, PromotionSubmitResponse, PromotionSummary
@@ -37,7 +37,7 @@ from app.services.analytics import (
     get_inventory_turnover,
     get_promotion_review,
 )
-from app.services.catalog import list_skus
+from app.services.catalog import get_catalog_health_and_replenishment, list_skus
 from app.services.inventory import LOW_STOCK_THRESHOLD
 from app.services.knowledge import build_embedding_client, build_rerank_client, search_knowledge_base
 from app.services.orders import sku_sales
@@ -812,4 +812,49 @@ async def query_catalog_tool(
         )
     except Exception as exc:
         logger.warning("Agent tool query_catalog failed: %s", type(exc).__name__)
+        raise
+
+
+async def get_catalog_health_tool(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    shop_id: int,
+    as_of: date,
+    days: int = 7,
+    safety_days: int = 14,
+) -> tuple[CatalogHealthResponse, ToolCallRecord]:
+    """只读巡检本店商品资料完整性、毛利风险与基于日均销量的补货建议。"""
+    resolved_days = max(1, min(90, int(days)))
+    resolved_safety = max(1, min(90, int(safety_days)))
+    started = perf_counter()
+    request_payload = {
+        "shop_id": shop_id,
+        "as_of": as_of.isoformat(),
+        "days": resolved_days,
+        "safety_days": resolved_safety,
+    }
+    try:
+        async with session_factory() as session:
+            result = await get_catalog_health_and_replenishment(
+                session,
+                shop_id=shop_id,
+                as_of=as_of,
+                days=resolved_days,
+                safety_days=resolved_safety,
+            )
+        elapsed_ms = int((perf_counter() - started) * 1000)
+        return result, ToolCallRecord(
+            tool_name="get_catalog_health",
+            request_json=request_payload,
+            response_summary={
+                "total_skus": result.total_skus,
+                "issue_count": result.issue_count,
+                "urgent_restock_count": result.urgent_restock_count,
+                "total_recommended_qty": result.total_recommended_qty,
+            },
+            status="succeeded",
+            duration_ms=elapsed_ms,
+        )
+    except Exception as exc:
+        logger.warning("Agent tool get_catalog_health failed: %s", type(exc).__name__)
         raise

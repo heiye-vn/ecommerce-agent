@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.agent.llm_gateway import classify as _gateway_classify
 from app.agent.llm_gateway import classify_with_metadata
 from app.agent.llm_gateway import synthesize_knowledge_answer as _gateway_synthesize_knowledge_answer
-from app.agent.research import StepCallback, run_readonly_research
+from app.agent.research import DeltaCallback, StepCallback, run_readonly_research
 from app.agent.tools import (
     ToolCallRecord,
     preview_price_change_tool,
@@ -36,6 +36,7 @@ from app.schemas.agent import (
     PromotionContext,
     QueryIntent,
     RefundContext,
+    ResearchContext,
 )
 from app.services.price_change_preview import parse_price_change_reason, parse_target_price
 from app.services.promotion_preview import (
@@ -59,6 +60,7 @@ class QueryState(TypedDict, total=False):
     pending_refund_plan: PendingRefundPlan | None
     prior_price_change_context: PriceChangeContext | None
     pending_price_change_plan: PendingPriceChangePlan | None
+    research_context: ResearchContext | None
     intent: QueryIntent
     llm_provider: str | None
     model_name: str | None
@@ -79,6 +81,7 @@ class QueryContext(TypedDict):
     session_factory: async_sessionmaker[AsyncSession]
     settings: AppSettings | None
     on_step: NotRequired[StepCallback | None]
+    on_delta: NotRequired[DeltaCallback | None]
 
 
 async def _emit_step(ctx: QueryContext, payload: dict[str, Any]) -> None:
@@ -97,6 +100,69 @@ QUESTION_OR_RULE_SIGNAL = re.compile(
 )
 NON_REFUND_DOMAIN_SIGNAL = re.compile(r"(?:促销|打折|调价|改价)")
 NON_PRICE_CHANGE_DOMAIN_SIGNAL = re.compile(r"(?:促销|打折|退款)")
+BATCH_REFERENCE_SIGNAL = re.compile(
+    r"(?:那几个|这几个|这些|那批|所有|全部|一起|都给|都做|都打|都调|批量|前\s*[2-9一二两三四五]|前几)"
+)
+SLOW_REFERENCE_SIGNAL = re.compile(r"(?:周转最慢|周转慢|滞销|清仓|动销慢)")
+TOP_REFERENCE_SIGNAL = re.compile(r"(?:卖得最好|热销|销量最高|畅销|第一名|排第一|top\s*1)", re.IGNORECASE)
+LOW_STOCK_REFERENCE_SIGNAL = re.compile(r"(?:低库存|补货|缺货|库存预警)")
+ISSUE_REFERENCE_SIGNAL = re.compile(r"(?:毛利|倒挂|资料异常|问题商品|巡检)")
+GENERIC_SINGLE_REFERENCE_SIGNAL = re.compile(
+    r"(?:刚才那个|上面那个|这个商品|那个商品|这个\s*sku|那个\s*sku|它)",
+    re.IGNORECASE,
+)
+
+
+def _preserve_research_context(
+    answer: AgentAnswer,
+    research_ctx: ResearchContext | None,
+    shop_id: int,
+) -> AgentAnswer:
+    if answer.research_context is not None:
+        return answer
+    if research_ctx is None or research_ctx.shop_id != shop_id:
+        return answer
+    return answer.model_copy(update={"research_context": research_ctx})
+
+
+def _resolve_referenced_sku(
+    message: str,
+    research_ctx: ResearchContext | None,
+    shop_id: int,
+) -> tuple[str | None, str | None, str | None]:
+    """根据同店只读分析上下文受控解析单个指代 SKU；批量或模糊指代返回拦截原因。"""
+    if BATCH_REFERENCE_SIGNAL.search(message):
+        return None, None, "batch"
+    if research_ctx is None or research_ctx.shop_id != shop_id:
+        return None, None, None
+
+    if SLOW_REFERENCE_SIGNAL.search(message):
+        if research_ctx.slowest_skus:
+            return research_ctx.slowest_skus[0], "上轮库存周转分析", None
+        return None, None, "ambiguous" if research_ctx.referenced_skus else None
+
+    if TOP_REFERENCE_SIGNAL.search(message):
+        if research_ctx.top_selling_skus:
+            return research_ctx.top_selling_skus[0], "上轮热销排行", None
+        return None, None, "ambiguous" if research_ctx.referenced_skus else None
+
+    if LOW_STOCK_REFERENCE_SIGNAL.search(message):
+        if research_ctx.low_stock_skus:
+            return research_ctx.low_stock_skus[0], "上轮库存与补货分析", None
+        return None, None, "ambiguous" if research_ctx.referenced_skus else None
+
+    if ISSUE_REFERENCE_SIGNAL.search(message):
+        if research_ctx.issue_skus:
+            return research_ctx.issue_skus[0], "上轮商品资料巡检", None
+        return None, None, "ambiguous" if research_ctx.referenced_skus else None
+
+    if GENERIC_SINGLE_REFERENCE_SIGNAL.search(message):
+        if len(research_ctx.referenced_skus) == 1:
+            return research_ctx.referenced_skus[0], "上轮只读分析结果", None
+        if len(research_ctx.referenced_skus) > 1:
+            return None, None, "ambiguous"
+
+    return None, None, None
 
 
 def _matches_promotion_follow_up(message: str) -> bool:
@@ -398,6 +464,7 @@ async def follow_up_promotion(state: QueryState, runtime: Runtime[QueryContext])
         timezone_name=ctx["timezone_name"],
     )
     answer.tool_calls = 1
+    answer = _preserve_research_context(answer, state.get("research_context"), ctx["shop_id"])
     return {
         "task_type": "promotion_preview",
         "tool_records": [record],
@@ -456,6 +523,7 @@ async def follow_up_price_change(state: QueryState, runtime: Runtime[QueryContex
         reason=reason,
     )
     answer.tool_calls = 1
+    answer = _preserve_research_context(answer, state.get("research_context"), ctx["shop_id"])
     return {
         "task_type": "price_change_preview",
         "tool_records": [record],
@@ -623,11 +691,19 @@ async def respond(state: QueryState, runtime: Runtime[QueryContext]) -> dict[str
                 "status": "done",
             },
         )
-        answer_text = await synthesize_knowledge_answer(
-            state["message"],
-            qa_result.citations,
-            settings=ctx.get("settings"),
-        )
+        if synthesize_knowledge_answer is _gateway_synthesize_knowledge_answer:
+            answer_text = await synthesize_knowledge_answer(
+                state["message"],
+                qa_result.citations,
+                settings=ctx.get("settings"),
+                on_delta=ctx.get("on_delta"),
+            )
+        else:
+            answer_text = await synthesize_knowledge_answer(
+                state["message"],
+                qa_result.citations,
+                settings=ctx.get("settings"),
+            )
         return {
             "task_type": "knowledge_qa",
             "tool_records": [record],
@@ -650,6 +726,7 @@ async def respond(state: QueryState, runtime: Runtime[QueryContext]) -> dict[str
             settings=ctx.get("settings"),
             use_llm_planner=(classify is _gateway_classify),
             on_step=ctx.get("on_step"),
+            on_delta=ctx.get("on_delta"),
         )
         return {
             "task_type": "analytics_research",
@@ -676,18 +753,77 @@ async def respond(state: QueryState, runtime: Runtime[QueryContext]) -> dict[str
             ),
         }
 
+    research_ctx = state.get("research_context")
     codes = {match.group().upper() for match in SKU_PATTERN.finditer(state["message"])}
     code = intent.sku_code
-    if not code or len(codes) != 1 or code.upper() not in codes or not re.fullmatch(SKU_PATTERN, code):
+    resolution_prefix = ""
+
+    if not codes and not code:
+        resolved_sku, resolution_note, reject_reason = _resolve_referenced_sku(
+            state["message"], research_ctx, ctx["shop_id"]
+        )
+        if reject_reason == "batch":
+            return {
+                "task_type": intent.kind,
+                "tool_records": [],
+                "answer": _preserve_research_context(
+                    AgentAnswer(
+                        kind="unsupported",
+                        message="暂不支持对多个商品批量执行促销或调价，请指定单个 SKU 编码生成预览方案。",
+                    ),
+                    research_ctx,
+                    ctx["shop_id"],
+                ),
+            }
+        if reject_reason == "ambiguous":
+            candidates = "、".join(research_ctx.referenced_skus[:4]) if research_ctx else ""
+            hint = f"（上轮涉及：{candidates}）" if candidates else ""
+            return {
+                "task_type": intent.kind,
+                "tool_records": [],
+                "answer": _preserve_research_context(
+                    AgentAnswer(
+                        kind="clarify",
+                        message=(
+                            f"上轮分析涉及多个商品{hint}，请明确指定单个 SKU 编码，"
+                            "例如：给 SKU-001 做 8 折、持续 3 天的促销。"
+                        ),
+                    ),
+                    research_ctx,
+                    ctx["shop_id"],
+                ),
+            }
+        if resolved_sku is not None:
+            sku_code = resolved_sku
+            resolution_prefix = f"已根据{resolution_note}锁定 {resolved_sku}。"
+        else:
+            return {
+                "task_type": intent.kind,
+                "tool_records": [],
+                "answer": _preserve_research_context(
+                    AgentAnswer(
+                        kind="clarify",
+                        message="请提供一个明确的 SKU 编码，例如：查一下 SKU-001 最近 7 天销量。",
+                    ),
+                    research_ctx,
+                    ctx["shop_id"],
+                ),
+            }
+    elif not code or len(codes) != 1 or code.upper() not in codes or not re.fullmatch(SKU_PATTERN, code):
         return {
             "task_type": intent.kind,
             "tool_records": [],
-            "answer": AgentAnswer(
-                kind="clarify",
-                message="请提供一个明确的 SKU 编码，例如：查一下 SKU-001 最近 7 天销量。",
+            "answer": _preserve_research_context(
+                AgentAnswer(
+                    kind="clarify",
+                    message="请提供一个明确的 SKU 编码，例如：查一下 SKU-001 最近 7 天销量。",
+                ),
+                research_ctx,
+                ctx["shop_id"],
             ),
         }
-    sku_code = code.upper()
+    else:
+        sku_code = code.upper()
 
     if intent.kind == "price_change":
         target_price = parse_target_price(state["message"], price_hint=intent.target_price)
@@ -700,6 +836,9 @@ async def respond(state: QueryState, runtime: Runtime[QueryContext]) -> dict[str
             reason=reason,
         )
         answer.tool_calls = 1
+        if resolution_prefix and not answer.message.startswith(resolution_prefix):
+            answer.message = f"{resolution_prefix}{answer.message}"
+        answer = _preserve_research_context(answer, research_ctx, ctx["shop_id"])
         return {
             "task_type": "price_change_preview",
             "tool_records": [record],
@@ -719,12 +858,16 @@ async def respond(state: QueryState, runtime: Runtime[QueryContext]) -> dict[str
             return {
                 "task_type": "promotion_preview",
                 "tool_records": [],
-                "answer": AgentAnswer(
-                    kind="clarify",
-                    message=(
-                        "请提供单一折扣和整数天数。库存使用沙箱固定门槛 100 件，"
-                        "例如：给 SKU-001 做 8 折、持续 3 天的促销。"
+                "answer": _preserve_research_context(
+                    AgentAnswer(
+                        kind="clarify",
+                        message=(
+                            f"{resolution_prefix}请提供单一折扣和整数天数。库存使用沙箱固定门槛 100 件，"
+                            f"例如：给 {sku_code} 做 8 折、持续 3 天的促销。"
+                        ),
                     ),
+                    research_ctx,
+                    ctx["shop_id"],
                 ),
             }
         start_match, ambiguous_date = resolve_start_date_match(
@@ -736,9 +879,16 @@ async def respond(state: QueryState, runtime: Runtime[QueryContext]) -> dict[str
             return {
                 "task_type": "promotion_preview",
                 "tool_records": [],
-                "answer": AgentAnswer(
-                    kind="clarify",
-                    message="请指定一个活动开始日期，例如 11 月 22 日开始。活动从店铺当地日期的 00:00 开始。",
+                "answer": _preserve_research_context(
+                    AgentAnswer(
+                        kind="clarify",
+                        message=(
+                            f"{resolution_prefix}请指定一个活动开始日期，"
+                            "例如 11 月 22 日开始。活动从店铺当地日期的 00:00 开始。"
+                        ),
+                    ),
+                    research_ctx,
+                    ctx["shop_id"],
                 ),
             }
         answer, record = await preview_promotion_tool(
@@ -749,6 +899,9 @@ async def respond(state: QueryState, runtime: Runtime[QueryContext]) -> dict[str
             timezone_name=ctx["timezone_name"],
         )
         answer.tool_calls = 1
+        if resolution_prefix and not answer.message.startswith(resolution_prefix):
+            answer.message = f"{resolution_prefix}{answer.message}"
+        answer = _preserve_research_context(answer, research_ctx, ctx["shop_id"])
         return {
             "task_type": "promotion_preview",
             "tool_records": [record],
@@ -766,20 +919,30 @@ async def respond(state: QueryState, runtime: Runtime[QueryContext]) -> dict[str
         return {
             "task_type": "sales_query",
             "tool_records": [record],
-            "answer": AgentAnswer(
-                kind="not_found",
-                message=f"当前店铺没有找到 {sku_code}。请核对编码后重试。",
-                tool_calls=1,
+            "answer": _preserve_research_context(
+                AgentAnswer(
+                    kind="not_found",
+                    message=f"{resolution_prefix}当前店铺没有找到 {sku_code}。请核对编码后重试。",
+                    tool_calls=1,
+                ),
+                research_ctx,
+                ctx["shop_id"],
             ),
         }
     return {
         "task_type": "sales_query",
         "tool_records": [record],
-        "answer": AgentAnswer(
-            kind="sales",
-            message=f"{sales.sku_code} 在当前店铺最近 7 个完整自然日共售出 {sales.units_sold} 件。",
-            sales=sales,
-            tool_calls=1,
+        "answer": _preserve_research_context(
+            AgentAnswer(
+                kind="sales",
+                message=(
+                    f"{resolution_prefix}{sales.sku_code} 在当前店铺最近 7 个完整自然日共售出 {sales.units_sold} 件。"
+                ),
+                sales=sales,
+                tool_calls=1,
+            ),
+            research_ctx,
+            ctx["shop_id"],
         ),
     }
 

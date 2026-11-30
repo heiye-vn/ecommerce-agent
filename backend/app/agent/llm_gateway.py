@@ -1,6 +1,8 @@
+import inspect
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 from langchain_openai import ChatOpenAI
 from pydantic import SecretStr
@@ -25,11 +27,13 @@ SYSTEM_PROMPT = (
     "“已有退款处理中还能再申请吗？”，不涉及具体 SKU 编码实时销量/调价/促销操作，也不涉及具体订单号查单/退款），"
     "返回 kind='knowledge_qa'。\n"
     "3. 当用户询问经营指标概览、店铺销售额/GMV/客单价/退款率、热销/畅销 SKU 排行、"
-    "多日窗口（如近 14 天/30 天）销量趋势、库存周转/滞销/清仓建议、经营日报或历史促销活动复盘效果"
+    "多日窗口（如近 14 天/30 天）销量趋势、库存周转/滞销/清仓建议、商品资料巡检/毛利检查/补货建议、"
+    "经营日报或历史促销活动复盘效果"
     "（如“这周哪些 SKU 卖得最好”“库存周转慢的商品给我出一版清仓建议”"
-    "“上次那个活动效果怎么样”“SKU-001 最近 30 天销量”“昨天经营日报”），"
+    "“检查商品资料异常和补货建议”“上次那个活动效果怎么样”“SKU-001 最近 30 天销量”“昨天经营日报”），"
     "且不要求直接修改库存/价格/提交审批时，返回 kind='analytics_research'。\n"
-    "4. 为单个 SKU 策划、预览或创建折扣促销（可附带查询该 SKU 的近 7 天销量或库存），返回 kind='promotion'。\n"
+    "4. 为单个 SKU（含通过“周转最慢的那个”“热销第一名”等指代上文分析结果的单个商品）策划、预览或创建折扣促销"
+    "（可附带查询该 SKU 的近 7 天销量或库存），返回 kind='promotion'。\n"
     "   - 若消息包含单一折扣（如 8 折、打八折、8.5 折），抽取数值到 discount（如 8、8.5）；\n"
     "   - 若消息包含单一整数持续天数（如 持续 3 天、做三天），抽取整数到 duration_days"
     "（排除“最近 7 天销量”这类查询窗口）；\n"
@@ -37,9 +41,9 @@ SYSTEM_PROMPT = (
     " 到 start_date；缺少开始日期仍归为 promotion；\n"
     "   - 若消息包含多组折扣/天数/日期区间、半天/小数天、具体时钟点（如上午10点）"
     "或自定义库存件数门槛，设置 ambiguous_terms=true。\n"
-    "5. 为单个 SKU 评估调整常规售价、预览调价或发起调价申请"
+    "5. 为单个 SKU（含指代上文单个商品）评估调整常规售价、预览调价或发起调价申请"
     "（如 调价、改价、将售价调到/改为某金额），返回 kind='price_change'。\n"
-    "   - 抽取原样出现的 SKU 编码到 sku_code；\n"
+    "   - 抽取原样出现的 SKU 编码到 sku_code；使用指代语未写出编码时 sku_code 返回 null；\n"
     "   - 若明确给出目标售价（如 调到 189 元），抽取目标价到 target_price；\n"
     "   - 若明确给出调价原因（如 原因调整冬季常规售价），抽取简要原因到 price_change_reason。\n"
     "6. 为某笔订单（如 ORD-20261111-01 / DEMO-20261120）核验退款资格、预览退款或申请退款，返回 kind='refund'。\n"
@@ -144,11 +148,37 @@ def _build_deterministic_knowledge_summary(citations: Sequence[KnowledgeCitation
     return summary
 
 
+def extract_chunk_text(chunk: Any) -> str:
+    content = getattr(chunk, "content", "")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict):
+                text = block.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+        return "".join(parts)
+    return ""
+
+
+async def _emit_delta(on_delta: Callable[[str], Any] | None, text: str) -> None:
+    if on_delta is None or not text:
+        return
+    outcome = on_delta(text)
+    if inspect.isawaitable(outcome):
+        await outcome
+
+
 async def synthesize_knowledge_answer(
     question: str,
     citations: Sequence[KnowledgeCitationItem],
     *,
     settings: AppSettings | None = None,
+    on_delta: Callable[[str], Any] | None = None,
 ) -> str:
     if not citations:
         return "当前知识库中暂未检索到当前角色权限可见的匹配规则条款，请先确认规则文档已完成索引。"
@@ -167,9 +197,15 @@ async def synthesize_knowledge_answer(
         "你是电商运营规则助手。请仅基于下方检索到的运营/售后规则片段，用简洁、明确的中文直接回答用户问题。\n"
         "严格要求：\n"
         "1. 先给出明确结论，再结合条款要点作 2-3 句简明说明，并标明出处章节或页码；\n"
-        "2. 严禁编造片段之外的规则、价格、库存、订单金额或商品状态；\n"
-        "3. 不要声称已查询实时业务库或已发起审批/改价/退款操作。"
+        "2. 可使用加粗（**关键结论**）或简短列表提高可读性，但不要输出一级/二级标题符号（# 或 ##）；\n"
+        "3. 严禁编造片段之外的规则、价格、库存、订单金额或商品状态；\n"
+        "4. 不要声称已查询实时业务库或已发起审批/改价/退款操作。"
     )
+    messages = [
+        ("system", system_prompt),
+        ("human", f"问题：{question}\n\n已检索规则片段：\n{evidence_blocks}"),
+    ]
+    emitted_parts: list[str] = []
     try:
         client = (
             _get_or_create_client(channel)
@@ -183,10 +219,15 @@ async def synthesize_knowledge_answer(
                 temperature=0,
             )
         )
-        response = await client.ainvoke([
-            ("system", system_prompt),
-            ("human", f"问题：{question}\n\n已检索规则片段：\n{evidence_blocks}"),
-        ])
+        if on_delta is not None and hasattr(client, "astream"):
+            async for chunk in client.astream(messages):
+                piece = extract_chunk_text(chunk)
+                if piece:
+                    emitted_parts.append(piece)
+                    await _emit_delta(on_delta, piece)
+            streamed = "".join(emitted_parts).strip()
+            return streamed or _build_deterministic_knowledge_summary(citations)
+        response = await client.ainvoke(messages)
         raw_content = getattr(response, "content", "")
         text = raw_content.strip() if isinstance(raw_content, str) else ""
         return text or _build_deterministic_knowledge_summary(citations)
@@ -196,6 +237,8 @@ async def synthesize_knowledge_answer(
             channel.provider,
             type(exc).__name__,
         )
+        if emitted_parts:
+            return "".join(emitted_parts).strip()
         return _build_deterministic_knowledge_summary(citations)
 
 
@@ -230,6 +273,7 @@ __all__ = [
     "classify",
     "classify_with_metadata",
     "clear_client_cache",
+    "extract_chunk_text",
     "get_chat_client",
     "synthesize_knowledge_answer",
 ]

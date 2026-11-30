@@ -177,6 +177,27 @@ class ResearchToolTraceItem(BaseModel):
     status: Literal["succeeded", "failed"] = "succeeded"
 
 
+class ResearchActionHint(BaseModel):
+    action_type: Literal["promotion", "price_change", "restock_view"]
+    sku_code: str
+    product_name: str | None = None
+    label: str
+    prompt: str | None = None
+    target_route: str | None = None
+
+
+class ResearchContext(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    shop_id: int = Field(gt=0, le=2_147_483_647)
+    business_day: date
+    slowest_skus: list[str] = Field(default_factory=list)
+    top_selling_skus: list[str] = Field(default_factory=list)
+    low_stock_skus: list[str] = Field(default_factory=list)
+    issue_skus: list[str] = Field(default_factory=list)
+    referenced_skus: list[str] = Field(default_factory=list)
+
+
 class AnalyticsResearchReport(BaseModel):
     headline: str
     facts: list[str] = Field(default_factory=list)
@@ -185,6 +206,7 @@ class AnalyticsResearchReport(BaseModel):
     data_window: str | None = None
     tools_used: list[str] = Field(default_factory=list)
     tool_traces: list[ResearchToolTraceItem] = Field(default_factory=list)
+    action_hints: list[ResearchActionHint] = Field(default_factory=list)
     isolation_notice: str = (
         "本分析仅基于本店只读数据库查询结果，严格区分数据事实与运营建议，"
         "未修改任何价格、库存、订单或提交审批。"
@@ -267,3 +289,46 @@ class AgentAnswer(BaseModel):
     pending_refund_plan: PendingRefundPlan | None = None
     refund_submission: RefundSubmitResponse | None = None
     knowledge: KnowledgeQaResult | None = None
+    research_context: ResearchContext | None = None
+
+
+class AgentSessionSummary(BaseModel):
+    id: int
+    shop_id: int
+    title: str
+    message_count: int = 0
+    last_kind: str | None = None
+    has_pending_plan: bool = False
+    awaiting_follow_up: Literal["promotion", "refund", "price_change"] | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class AgentSessionMessageItem(BaseModel):
+    id: int
+    role: Literal["user", "assistant"]
+    content: str
+    created_at: datetime
+    answer: AgentAnswer | None = None
+
+
+class AgentSessionDetail(BaseModel):
+    id: int
+    shop_id: int
+    title: str
+    has_pending_plan: bool = False
+    awaiting_follow_up: Literal["promotion", "refund", "price_change"] | None = None
+    created_at: datetime
+    updated_at: datetime
+    messages: list[AgentSessionMessageItem] = Field(default_factory=list)
+
+
+class AgentSessionRenameRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    title: str = Field(min_length=1, max_length=100)
+
+
+class AgentSessionDeleteResponse(BaseModel):
+    deleted: bool = True
+    session_id: int

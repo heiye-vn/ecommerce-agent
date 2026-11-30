@@ -5,14 +5,21 @@ from contextlib import suppress
 from dataclasses import asdict
 from typing import Any
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from fastapi.responses import StreamingResponse
 
 from app.agent.graph import query_graph
 from app.agent.llm_gateway import ModelUnavailable
-from app.api.auth import AppConfig, Clock, OperatorShop, SessionFactory, reject_cross_origin
+from app.api.auth import AppConfig, Clock, Database, OperatorShop, SessionFactory, reject_cross_origin
 from app.core.errors import AppError
-from app.schemas.agent import AgentAnswer, AgentQuery
+from app.schemas.agent import (
+    AgentAnswer,
+    AgentQuery,
+    AgentSessionDeleteResponse,
+    AgentSessionDetail,
+    AgentSessionRenameRequest,
+    AgentSessionSummary,
+)
 from app.services import agent as agent_service
 
 router = APIRouter(prefix="/api/shops/{shop_id}/agent", tags=["agent"])
@@ -65,6 +72,7 @@ async def query_agent(
                 "pending_refund_plan": loaded.pending_refund_plan,
                 "prior_price_change_context": loaded.prior_price_change,
                 "pending_price_change_plan": loaded.pending_price_change_plan,
+                "research_context": loaded.research_context,
             },
             context={
                 "organization_id": shop.organization_id,
@@ -162,9 +170,32 @@ async def stream_query_agent(
             return
 
         queue: asyncio.Queue[tuple[str, dict[str, Any]] | None] = asyncio.Queue()
+        emitted_delta = False
+        synthesize_started = False
 
         async def _push_step(step_payload: dict[str, Any]) -> None:
+            nonlocal synthesize_started
+            if step_payload.get("step") == "synthesize":
+                synthesize_started = True
             await queue.put(("step", step_payload))
+
+        async def _push_delta(text: str) -> None:
+            nonlocal emitted_delta, synthesize_started
+            if not text:
+                return
+            if not synthesize_started:
+                synthesize_started = True
+                await queue.put((
+                    "step",
+                    {
+                        "step": "synthesize",
+                        "title": "组织回答与口径",
+                        "detail": "正在流式生成回答",
+                        "status": "running",
+                    },
+                ))
+            emitted_delta = True
+            await queue.put(("delta", {"text": text}))
 
         async def _run_graph() -> dict[str, Any]:
             try:
@@ -177,6 +208,7 @@ async def stream_query_agent(
                         "pending_refund_plan": loaded.pending_refund_plan,
                         "prior_price_change_context": loaded.prior_price_change,
                         "pending_price_change_plan": loaded.pending_price_change_plan,
+                        "research_context": loaded.research_context,
                     },
                     context={
                         "organization_id": shop.organization_id,
@@ -190,6 +222,7 @@ async def stream_query_agent(
                         "session_factory": session_factory,
                         "settings": settings,
                         "on_step": _push_step,
+                        "on_delta": _push_delta,
                     },
                 )
             finally:
@@ -220,18 +253,20 @@ async def stream_query_agent(
             tool_records = outcome.get("tool_records", [])
             task_type: str = outcome.get("task_type", answer.kind)
 
-            yield _format_sse(
-                "step",
-                {
-                    "step": "synthesize",
-                    "title": "组织回答与口径",
-                    "detail": "正在整理结构化结果",
-                    "status": "running",
-                },
-            )
-            for chunk in _chunk_text(answer.message):
-                yield _format_sse("delta", {"text": chunk})
-                await asyncio.sleep(0)
+            if not emitted_delta:
+                if not synthesize_started:
+                    yield _format_sse(
+                        "step",
+                        {
+                            "step": "synthesize",
+                            "title": "组织回答与口径",
+                            "detail": "正在整理结构化结果",
+                            "status": "running",
+                        },
+                    )
+                for chunk in _chunk_text(answer.message):
+                    yield _format_sse("delta", {"text": chunk})
+                    await asyncio.sleep(0)
 
             async with session_factory.begin() as write_session:
                 session_id, task_id = await agent_service.record_turn(
@@ -283,4 +318,62 @@ async def stream_query_agent(
             "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
         },
+    )
+
+
+@router.get("/sessions")
+async def list_agent_sessions(
+    shop: OperatorShop,
+    session: Database,
+    limit: int = Query(default=30, ge=1, le=100),
+) -> list[AgentSessionSummary]:
+    return await agent_service.list_sessions(
+        session,
+        user_id=shop.user_id,
+        shop_id=shop.id,
+        limit=limit,
+    )
+
+
+@router.get("/sessions/{session_id}")
+async def get_agent_session(
+    session_id: int,
+    shop: OperatorShop,
+    session: Database,
+) -> AgentSessionDetail:
+    return await agent_service.get_session_detail(
+        session,
+        user_id=shop.user_id,
+        shop_id=shop.id,
+        session_id=session_id,
+    )
+
+
+@router.patch("/sessions/{session_id}", dependencies=[Depends(reject_cross_origin)])
+async def rename_agent_session(
+    session_id: int,
+    payload: AgentSessionRenameRequest,
+    shop: OperatorShop,
+    session: Database,
+) -> AgentSessionSummary:
+    return await agent_service.rename_session(
+        session,
+        user_id=shop.user_id,
+        shop_id=shop.id,
+        session_id=session_id,
+        title=payload.title,
+    )
+
+
+@router.delete("/sessions/{session_id}", dependencies=[Depends(reject_cross_origin)])
+async def delete_agent_session(
+    session_id: int,
+    shop: OperatorShop,
+    session: Database,
+) -> AgentSessionDeleteResponse:
+    return await agent_service.delete_session(
+        session,
+        user_id=shop.user_id,
+        shop_id=shop.id,
+        session_id=session_id,
     )

@@ -12,10 +12,11 @@ from langchain_core.tools import StructuredTool
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.agent.llm_gateway import get_chat_client
+from app.agent.llm_gateway import extract_chunk_text, get_chat_client
 from app.agent.tools import (
     ToolCallRecord,
     get_analytics_overview_tool,
+    get_catalog_health_tool,
     get_daily_report_tool,
     get_inventory_turnover_tool,
     get_promotion_review_tool,
@@ -29,6 +30,8 @@ from app.schemas.agent import (
     SKU_PATTERN,
     AgentAnswer,
     AnalyticsResearchReport,
+    ResearchActionHint,
+    ResearchContext,
     ResearchToolTraceItem,
 )
 from app.schemas.analytics import (
@@ -37,7 +40,7 @@ from app.schemas.analytics import (
     InventoryTurnoverResponse,
     PromotionReviewResponse,
 )
-from app.schemas.catalog import CatalogSku
+from app.schemas.catalog import CatalogHealthResponse, CatalogSku
 from app.schemas.orders import SkuSales
 from app.schemas.promotions import PromotionSummary
 
@@ -46,11 +49,13 @@ logger = logging.getLogger(__name__)
 MAX_RESEARCH_STEPS = 4
 
 StepCallback = Callable[[dict[str, Any]], Any]
+DeltaCallback = Callable[[str], Any]
 
 TOOL_LABELS: dict[str, str] = {
     "get_analytics_overview": "经营概览与销量排行",
     "get_daily_report": "单日经营日报",
     "get_inventory_turnover": "库存周转与低库存预警",
+    "get_catalog_health": "商品资料巡检与补货建议",
     "list_promotions": "查询店铺促销列表",
     "get_promotion_review": "促销活动复盘分析",
     "query_catalog": "商品与库存快照查询",
@@ -61,7 +66,8 @@ TOOL_LABELS: dict[str, str] = {
 _DAYS_REGEX = re.compile(r"(?:最近|近|过去|前)?\s*([0-9]{1,2})\s*(?:天|日)")
 _PROMO_NO_REGEX = re.compile(r"PRM-[0-9]{8}-[0-9]{2,}", re.IGNORECASE)
 _REVIEW_SIGNAL = re.compile(r"(?:复盘|活动效果|促销效果|活动表现|PRM-|咖啡器具周|体验周|上次.*活动)")
-_TURNOVER_SIGNAL = re.compile(r"(?:清仓|滞销|周转|低库存|缺货|补货|盘一下|周转慢)")
+_HEALTH_SIGNAL = re.compile(r"(?:资料检查|资料巡检|商品检查|商品巡检|补货建议|补货|安全库存|毛利异常|负毛利|巡检)")
+_TURNOVER_SIGNAL = re.compile(r"(?:清仓|滞销|周转|低库存|缺货|盘一下|周转慢)")
 _DAILY_SIGNAL = re.compile(r"(?:日报|昨天|昨日)")
 _OVERVIEW_SIGNAL = re.compile(r"(?:最好|排行|畅销|热销|概览|看板|GMV|销售额|客单价|退款率|销量|经营)")
 
@@ -99,6 +105,11 @@ class _DailyReportArgs(BaseModel):
 
 class _TurnoverArgs(BaseModel):
     days: int = Field(default=7, ge=1, le=90, description="库存周转统计天数，常用 7 或 30。")
+
+
+class _CatalogHealthArgs(BaseModel):
+    days: int = Field(default=7, ge=1, le=90, description="销量窗口天数，常用 7、14 或 30。")
+    safety_days: int = Field(default=14, ge=1, le=90, description="安全库存天数，默认 14 天。")
 
 
 class _ListPromotionsArgs(BaseModel):
@@ -144,6 +155,7 @@ class _ResearchToolbox:
         self.overview: AnalyticsOverviewResponse | None = None
         self.daily_report: DailyReportResponse | None = None
         self.turnover: InventoryTurnoverResponse | None = None
+        self.catalog_health: CatalogHealthResponse | None = None
         self.promotions: list[PromotionSummary] | None = None
         self.promotion_review: PromotionReviewResponse | None = None
         self.catalog_items: list[CatalogSku] | None = None
@@ -215,6 +227,33 @@ class _ResearchToolbox:
                 "tool_name": "get_inventory_turnover",
                 "title": label,
                 "detail": f"{len(res.items)} 个 SKU · {res.low_stock_count} 个低库存",
+                "status": "done",
+            },
+        )
+        return res.model_dump(mode="json")
+
+    async def call_catalog_health(self, days: int = 7, safety_days: int = 14) -> dict[str, Any]:
+        label = TOOL_LABELS["get_catalog_health"]
+        await _notify_step(
+            self.on_step,
+            {"step": "tool_call", "tool_name": "get_catalog_health", "title": label, "status": "running"},
+        )
+        res, record = await get_catalog_health_tool(
+            self.session_factory,
+            shop_id=self.shop_id,
+            as_of=self.business_day,
+            days=days,
+            safety_days=safety_days,
+        )
+        self.records.append(record)
+        self.catalog_health = res
+        await _notify_step(
+            self.on_step,
+            {
+                "step": "tool_call",
+                "tool_name": "get_catalog_health",
+                "title": label,
+                "detail": f"{res.issue_count} 项异常 · {res.urgent_restock_count} 个紧急补货",
                 "status": "done",
             },
         )
@@ -380,6 +419,12 @@ class _ResearchToolbox:
                 args_schema=_TurnoverArgs,
             ),
             StructuredTool.from_function(
+                coroutine=self.call_catalog_health,
+                name="get_catalog_health",
+                description="巡检商品资料完整性、毛利异常，并基于日均销量与安全库存计算补货建议。",
+                args_schema=_CatalogHealthArgs,
+            ),
+            StructuredTool.from_function(
                 coroutine=self.call_list_promotions,
                 name="list_promotions",
                 description="列出当前店铺所有促销活动编号、名称、状态和参与SKU。",
@@ -467,6 +512,41 @@ class _ResearchToolbox:
             headlines.append("库存周转与动销建议")
             methodologies.append(tv.methodology)
 
+        if self.catalog_health is not None:
+            ch = self.catalog_health
+            windows.append(f"补货基准 {ch.start_date:%m/%d}–{ch.end_date:%m/%d}（安全库存 {ch.safety_days} 天）")
+            if ch.issues:
+                issue_desc = "、".join(f"{item.sku_code}（{item.title}）" for item in ch.issues[:3])
+                facts.append(
+                    f"商品资料巡检发现 {ch.issue_count} 项异常（严重 {ch.error_issue_count} 项）：{issue_desc}。"
+                )
+                first_issue = ch.issues[0]
+                if first_issue.suggested_action == "price_change":
+                    suggestions.append(
+                        f"定价核查建议：优先评估调整 {first_issue.sku_code} 售价（{first_issue.suggestion}）。"
+                    )
+            else:
+                facts.append(
+                    f"商品资料巡检：在售 {ch.active_skus}/{ch.total_skus} 个 SKU 毛利与库存快照完整，暂未发现异常。"
+                )
+
+            urgent_items = [item for item in ch.replenishment_items if item.priority in ("urgent", "recommended")]
+            if urgent_items:
+                rec_desc = "、".join(
+                    f"{item.sku_code}（可售 {item.available_qty if item.available_qty is not None else '缺失'}，"
+                    f"建议补 {item.recommended_restock_qty} 件）"
+                    for item in urgent_items[:3]
+                )
+                facts.append(
+                    f"补货建议：共 {len(urgent_items)} 个 SKU 需补货（紧急 {ch.urgent_restock_count} 个），"
+                    f"累计建议补货 {ch.total_recommended_qty} 件，重点关注 {rec_desc}。"
+                )
+                suggestions.append(
+                    f"补货执行提示：请前往「商品运营 → 库存与流水」为 {urgent_items[0].sku_code} 办理入库。"
+                )
+            headlines.append("商品资料巡检与补货建议")
+            methodologies.append(ch.methodology)
+
         if self.promotion_review is not None:
             rv = self.promotion_review
             windows.append(f"活动期 {rv.promo_start_date:%m/%d}–{rv.promo_end_date:%m/%d}")
@@ -521,6 +601,131 @@ class _ResearchToolbox:
         methodology = " ".join(dict.fromkeys(methodologies)) or f"统计范围：{shop_name} 只读数据库实时聚合。"
         data_window = " | ".join(dict.fromkeys(windows)) or None
 
+        # 确定性提炼只读上下文与「分析 → 行动」快捷按钮，供跨轮受控指代消解与页面联动
+        slowest_skus: list[str] = []
+        if self.turnover is not None:
+            eligible_slow = [
+                item
+                for item in self.turnover.items
+                if item.available_qty >= 100 and item.turnover_rate <= Decimal("0.50")
+            ]
+            eligible_slow.sort(key=lambda item: (item.turnover_rate, -item.available_qty))
+            slowest_skus = [item.sku_code for item in eligible_slow]
+            if not slowest_skus and self.turnover.items:
+                sorted_all = sorted(
+                    self.turnover.items,
+                    key=lambda item: (item.turnover_rate, -item.available_qty),
+                )
+                slowest_skus = [item.sku_code for item in sorted_all[:3]]
+
+        top_selling_skus = [item.sku_code for item in self.overview.sku_ranking] if self.overview is not None else []
+
+        low_stock_candidates: list[str] = []
+        if self.turnover is not None:
+            low_stock_candidates.extend(item.sku_code for item in self.turnover.items if item.low_stock)
+        if self.catalog_health is not None:
+            low_stock_candidates.extend(
+                item.sku_code
+                for item in self.catalog_health.replenishment_items
+                if item.priority in ("urgent", "recommended")
+            )
+        low_stock_skus = list(dict.fromkeys(low_stock_candidates))
+
+        issue_skus = (
+            list(dict.fromkeys(item.sku_code for item in self.catalog_health.issues))
+            if self.catalog_health is not None
+            else []
+        )
+
+        extra_skus: list[str] = []
+        if self.catalog_items:
+            extra_skus.extend(item.sku_code for item in self.catalog_items)
+        if self.sales_items:
+            extra_skus.extend(item.sku_code for item in self.sales_items)
+        referenced_skus = list(
+            dict.fromkeys(slowest_skus + top_selling_skus + low_stock_skus + issue_skus + extra_skus)
+        )
+
+        sku_names: dict[str, str] = {}
+        if self.turnover is not None:
+            for turnover_item in self.turnover.items:
+                sku_names.setdefault(turnover_item.sku_code, turnover_item.product_name)
+        if self.overview is not None:
+            for rank_item in self.overview.sku_ranking:
+                sku_names.setdefault(rank_item.sku_code, rank_item.product_name)
+        if self.catalog_health is not None:
+            for rep_item in self.catalog_health.replenishment_items:
+                sku_names.setdefault(rep_item.sku_code, rep_item.product_name)
+            for issue_item in self.catalog_health.issues:
+                sku_names.setdefault(issue_item.sku_code, issue_item.product_name)
+
+        action_hints: list[ResearchActionHint] = []
+        seen_hints: set[tuple[str, str]] = set()
+
+        def _add_hint(hint: ResearchActionHint) -> None:
+            key = (hint.action_type, hint.sku_code)
+            if key in seen_hints or len(action_hints) >= 4:
+                return
+            seen_hints.add(key)
+            action_hints.append(hint)
+
+        if slowest_skus:
+            slow_sku = slowest_skus[0]
+            _add_hint(
+                ResearchActionHint(
+                    action_type="promotion",
+                    sku_code=slow_sku,
+                    product_name=sku_names.get(slow_sku),
+                    label=f"起草 {slow_sku} 促销预览",
+                    prompt=f"给 {slow_sku} 做 8 折、持续 3 天的促销",
+                )
+            )
+            _add_hint(
+                ResearchActionHint(
+                    action_type="price_change",
+                    sku_code=slow_sku,
+                    product_name=sku_names.get(slow_sku),
+                    label=f"评估 {slow_sku} 调价",
+                    prompt=f"评估调整 {slow_sku} 的常规售价",
+                )
+            )
+
+        if low_stock_skus:
+            low_sku = low_stock_skus[0]
+            _add_hint(
+                ResearchActionHint(
+                    action_type="restock_view",
+                    sku_code=low_sku,
+                    product_name=sku_names.get(low_sku),
+                    label=f"前往 {low_sku} 库存补货",
+                    target_route=f"/catalog?tab=inventory&sku={low_sku}",
+                )
+            )
+
+        if self.catalog_health is not None:
+            for issue in self.catalog_health.issues:
+                if issue.suggested_action == "price_change":
+                    _add_hint(
+                        ResearchActionHint(
+                            action_type="price_change",
+                            sku_code=issue.sku_code,
+                            product_name=issue.product_name,
+                            label=f"起草 {issue.sku_code} 调价预览",
+                            prompt=f"评估调整 {issue.sku_code} 的常规售价",
+                        )
+                    )
+                    break
+
+        research_ctx = ResearchContext(
+            shop_id=self.shop_id,
+            business_day=self.business_day,
+            slowest_skus=slowest_skus[:5],
+            top_selling_skus=top_selling_skus[:5],
+            low_stock_skus=low_stock_skus[:5],
+            issue_skus=issue_skus[:5],
+            referenced_skus=referenced_skus[:10],
+        )
+
         report = AnalyticsResearchReport(
             headline=headline,
             facts=facts,
@@ -529,6 +734,7 @@ class _ResearchToolbox:
             data_window=data_window,
             tools_used=tools_used,
             tool_traces=traces,
+            action_hints=action_hints,
         )
         default_message = summary_override or (
             f"【{headline}】\n"
@@ -540,6 +746,7 @@ class _ResearchToolbox:
             message=default_message,
             tool_calls=len(self.records),
             analytics_report=report,
+            research_context=research_ctx,
         )
 
 
@@ -578,6 +785,12 @@ async def _run_deterministic_plan(message: str, toolbox: _ResearchToolbox) -> No
                     await toolbox.call_catalog(keyword=target.sku_code)
         return
 
+    if _HEALTH_SIGNAL.search(message):
+        await toolbox.call_catalog_health(days=days)
+        if _TURNOVER_SIGNAL.search(message):
+            await toolbox.call_turnover(days=days)
+        return
+
     if _TURNOVER_SIGNAL.search(message):
         await toolbox.call_turnover(days=days)
         await toolbox.call_catalog(keyword=sku_matches[0] if len(sku_matches) == 1 else None)
@@ -595,6 +808,14 @@ async def _run_deterministic_plan(message: str, toolbox: _ResearchToolbox) -> No
         await toolbox.call_catalog(keyword=sku_matches[0])
 
 
+async def _notify_delta(on_delta: DeltaCallback | None, text: str) -> None:
+    if on_delta is None or not text:
+        return
+    outcome = on_delta(text)
+    if inspect.isawaitable(outcome):
+        await outcome
+
+
 async def _run_llm_tool_loop(
     message: str,
     toolbox: _ResearchToolbox,
@@ -602,6 +823,7 @@ async def _run_llm_tool_loop(
     shop_name: str,
     business_day: date,
     settings: AppSettings | None,
+    on_delta: DeltaCallback | None = None,
 ) -> str | None:
     client_info = get_chat_client(settings)
     if client_info is None:
@@ -615,7 +837,7 @@ async def _run_llm_tool_loop(
         "请按需调用只读工具获取真实数据库事实，最多连续调用 4 轮工具。\n"
         "严格要求：\n"
         "1. 只能使用返回结果里的真实数字，严禁编造销量、价格、库存或活动编号；\n"
-        "2. 清晰区分「数据事实」与「运营建议」；\n"
+        "2. 清晰区分「数据事实」与「运营建议」，使用简洁分段与要点列表（避免使用 # / ## 等多级 Markdown 标题符号）；\n"
         "3. 明确告知不能直接改价、扣减库存或批准审批。"
     )
     conversation: list[Any] = [
@@ -665,12 +887,27 @@ async def _run_llm_tool_loop(
                 )
 
     if final_text is None and toolbox.records:
-        summary_msg = await client.ainvoke(
-            conversation + [HumanMessage(content="请基于以上只读工具结果给出简洁中文结论，区分事实与建议。")]
+        summary_prompt = HumanMessage(
+            content=(
+                "请基于以上只读工具结果给出简洁中文结论，清晰分段区分「数据事实」与「运营建议」。"
+                "不要输出 # 或 ## 标题符号。"
+            )
         )
-        raw = getattr(summary_msg, "content", "")
-        if isinstance(raw, str) and raw.strip():
-            final_text = raw.strip()
+        if on_delta is not None and hasattr(client, "astream"):
+            parts: list[str] = []
+            async for chunk in client.astream(conversation + [summary_prompt]):
+                piece = extract_chunk_text(chunk)
+                if piece:
+                    parts.append(piece)
+                    await _notify_delta(on_delta, piece)
+            streamed = "".join(parts).strip()
+            if streamed:
+                final_text = streamed
+        else:
+            summary_msg = await client.ainvoke(conversation + [summary_prompt])
+            raw = getattr(summary_msg, "content", "")
+            if isinstance(raw, str) and raw.strip():
+                final_text = raw.strip()
     return final_text
 
 
@@ -685,6 +922,7 @@ async def run_readonly_research(
     settings: AppSettings | None = None,
     use_llm_planner: bool = True,
     on_step: StepCallback | None = None,
+    on_delta: DeltaCallback | None = None,
 ) -> tuple[AgentAnswer, list[ToolCallRecord]]:
     """受控多步只读研究编排：优先使用 LLM 工具循环，失败或离线时降级到确定性只读工具链。"""
     toolbox = _ResearchToolbox(
@@ -703,6 +941,7 @@ async def run_readonly_research(
                 shop_name=shop_name,
                 business_day=business_day,
                 settings=settings,
+                on_delta=on_delta,
             )
         except Exception as exc:
             logger.warning("LLM research loop fell back to deterministic plan: %s", type(exc).__name__)
