@@ -1,8 +1,7 @@
 .page {
   width: 100%;
-  max-width: 1184px;
   min-width: 0;
-  padding: 28px 32px 32px;
+  padding: 24px clamp(24px, 2.2vw, 48px) 32px;
   box-sizing: border-box;
 }
 
@@ -40,6 +39,7 @@
 }
 
 .summary {
+  max-width: 78ch;
   margin: 0;
   color: #52525b;
   font-size: 14px;
@@ -218,7 +218,7 @@
 
 .detailGrid {
   display: grid;
-  grid-template-columns: minmax(0, 1.55fr) minmax(300px, 1fr);
+  grid-template-columns: minmax(0, 1fr) clamp(340px, 32%, 520px);
   gap: 20px;
   align-items: start;
 }
@@ -424,7 +424,7 @@
 
 .calendarGridWrap {
   display: grid;
-  grid-template-columns: minmax(0, 1.7fr) minmax(280px, 0.9fr);
+  grid-template-columns: minmax(0, 1fr) clamp(320px, 28%, 460px);
   gap: 16px;
   align-items: start;
 }

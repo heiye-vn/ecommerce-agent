@@ -1,6 +1,6 @@
 .page {
   min-width: 0;
-  padding: 24px 32px 32px;
+  padding: 24px clamp(24px, 2.2vw, 48px) 32px;
   color: #000;
   font-family: Inter, Helvetica, Arial, sans-serif;
 }
@@ -310,7 +310,7 @@
 
 .splitGrid {
   display: grid;
-  grid-template-columns: minmax(0, 1.55fr) minmax(290px, 1fr);
+  grid-template-columns: minmax(0, 1fr) clamp(340px, 32%, 520px);
   gap: 18px;
   align-items: start;
 }

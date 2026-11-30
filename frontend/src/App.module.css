@@ -230,9 +230,8 @@
 
 .workspace {
   width: 100%;
-  max-width: 1184px;
   min-width: 0;
-  padding: 32px;
+  padding: 24px clamp(24px, 2.2vw, 48px) 32px;
   box-sizing: border-box;
 }
 
