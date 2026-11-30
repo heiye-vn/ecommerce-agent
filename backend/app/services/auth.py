@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from hashlib import sha256
 from secrets import token_urlsafe
 
@@ -6,6 +6,7 @@ from sqlalchemy import and_, delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
 
+from app.core.clock import BusinessClock
 from app.core.security import (
     REFRESH_LIFETIME,
     AuthSettings,
@@ -13,8 +14,8 @@ from app.core.security import (
     read_access_token,
     verify_password,
 )
-from app.models import AuthSession, Membership, Organization, Shop, User
-from app.schemas.auth import LoginRequest, LoginResponse, ShopAccess, UserInfo
+from app.models import AuthSession, Membership, Organization, Role, Shop, User
+from app.schemas.auth import LoginRequest, LoginResponse, OrgAdminContext, ShopAccess, UserInfo
 
 
 def hash_refresh_token(token: str) -> str:
@@ -50,19 +51,91 @@ async def accessible_shops(
     return list(shops.values())
 
 
+async def is_organization_admin(session: AsyncSession, user_id: int) -> bool:
+    matched = await session.scalar(
+        select(Membership.id)
+        .join(Organization, Membership.organization_id == Organization.id)
+        .where(
+            Membership.user_id == user_id,
+            Membership.shop_id.is_(None),
+            Membership.role == Role.ADMIN,
+            Organization.status == "active",
+        )
+        .limit(1)
+    )
+    return matched is not None
+
+
+async def get_org_admin_context(session: AsyncSession, user_id: int) -> OrgAdminContext | None:
+    row = (
+        await session.execute(
+            select(
+                User.id,
+                User.name,
+                Organization.id,
+                Organization.name,
+            )
+            .join(Membership, Membership.user_id == User.id)
+            .join(Organization, Membership.organization_id == Organization.id)
+            .where(
+                User.id == user_id,
+                User.status == "active",
+                Organization.status == "active",
+                Membership.shop_id.is_(None),
+                Membership.role == Role.ADMIN,
+            )
+            .order_by(Organization.id.asc())
+            .limit(1)
+        )
+    ).one_or_none()
+    if row is None:
+        return None
+    uid, user_name, org_id, org_name = row
+    default_shop_id = await session.scalar(
+        select(Shop.id)
+        .where(Shop.organization_id == org_id, Shop.status == "active")
+        .order_by(Shop.id.asc())
+        .limit(1)
+    )
+    if default_shop_id is None:
+        return None
+    return OrgAdminContext(
+        user_id=uid,
+        organization_id=org_id,
+        organization_name=org_name,
+        default_shop_id=default_shop_id,
+        user_name=user_name,
+    )
+
+
 def login_response(
-    settings: AuthSettings, user: User, auth_session: AuthSession, shops: list[ShopAccess]
+    settings: AuthSettings,
+    user: User,
+    auth_session: AuthSession,
+    shops: list[ShopAccess],
+    *,
+    is_org_admin: bool = False,
+    sandbox_mode: bool = True,
+    business_date: date | None = None,
 ) -> LoginResponse:
     assert user.username is not None
     return LoginResponse(
         access_token=issue_access_token(settings, user.id, auth_session.id),
         user=UserInfo(id=user.id, username=user.username, name=user.name),
         shops=shops,
+        is_org_admin=is_org_admin,
+        sandbox_mode=sandbox_mode,
+        business_date=business_date,
     )
 
 
 async def login(
-    session: AsyncSession, settings: AuthSettings, credentials: LoginRequest
+    session: AsyncSession,
+    settings: AuthSettings,
+    credentials: LoginRequest,
+    *,
+    sandbox_mode: bool = True,
+    clock: BusinessClock | None = None,
 ) -> tuple[LoginResponse, str, datetime] | None:
     user = await session.scalar(select(User).where(User.username == credentials.username.strip()))
     matches = await run_in_threadpool(
@@ -73,6 +146,8 @@ async def login(
     shops = await accessible_shops(session, user.id)
     if not shops:
         return None
+    is_admin = await is_organization_admin(session, user.id)
+    resolved_date = await (clock or BusinessClock()).resolve_business_date(session, shops[0].timezone)
     await session.execute(
         delete(AuthSession).where(AuthSession.user_id == user.id, AuthSession.expires_at <= func.now())
     )
@@ -83,11 +158,28 @@ async def login(
     )
     session.add(auth_session)
     await session.flush()
-    return login_response(settings, user, auth_session, shops), token, auth_session.expires_at
+    return (
+        login_response(
+            settings,
+            user,
+            auth_session,
+            shops,
+            is_org_admin=is_admin,
+            sandbox_mode=sandbox_mode,
+            business_date=resolved_date,
+        ),
+        token,
+        auth_session.expires_at,
+    )
 
 
 async def refresh(
-    session: AsyncSession, settings: AuthSettings, token: str
+    session: AsyncSession,
+    settings: AuthSettings,
+    token: str,
+    *,
+    sandbox_mode: bool = True,
+    clock: BusinessClock | None = None,
 ) -> tuple[LoginResponse, str, datetime] | None:
     result = await session.execute(
         select(AuthSession, User)
@@ -105,9 +197,23 @@ async def refresh(
     shops = await accessible_shops(session, user.id)
     if not shops:
         return None
+    is_admin = await is_organization_admin(session, user.id)
+    resolved_date = await (clock or BusinessClock()).resolve_business_date(session, shops[0].timezone)
     token = token_urlsafe(32)
     auth_session.refresh_hash = hash_refresh_token(token)
-    return login_response(settings, user, auth_session, shops), token, auth_session.expires_at
+    return (
+        login_response(
+            settings,
+            user,
+            auth_session,
+            shops,
+            is_org_admin=is_admin,
+            sandbox_mode=sandbox_mode,
+            business_date=resolved_date,
+        ),
+        token,
+        auth_session.expires_at,
+    )
 
 
 async def logout(

@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from datetime import date
 
 from pydantic import BaseModel, Field
 
@@ -28,6 +29,18 @@ class LoginResponse(BaseModel):
     access_token: str
     user: UserInfo
     shops: list[ShopAccess]
+    is_org_admin: bool = False
+    sandbox_mode: bool = True
+    business_date: date | None = None
+
+
+@dataclass(frozen=True)
+class OrgAdminContext:
+    user_id: int
+    organization_id: int
+    organization_name: str
+    default_shop_id: int
+    user_name: str
 
 
 @dataclass(frozen=True)

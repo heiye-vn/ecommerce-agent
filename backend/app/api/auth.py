@@ -12,7 +12,7 @@ from app.core.db import create_database_engine, create_session_factory
 from app.core.errors import AppError
 from app.core.security import AuthSettings
 from app.models.org import Role
-from app.schemas.auth import LoginRequest, LoginResponse, ShopAccess, ShopContext
+from app.schemas.auth import LoginRequest, LoginResponse, OrgAdminContext, ShopAccess, ShopContext
 from app.services import auth
 
 router = APIRouter(prefix="/api", tags=["auth"])
@@ -99,9 +99,20 @@ def set_refresh_cookie(
 
 @router.post("/auth/login", dependencies=[Depends(reject_cross_origin)])
 async def login(
-    credentials: LoginRequest, response: Response, session: Database, settings: Settings
+    credentials: LoginRequest,
+    response: Response,
+    session: Database,
+    settings: Settings,
+    app_settings: AppConfig,
+    clock: Clock,
 ) -> LoginResponse:
-    result = await auth.login(session, settings, credentials)
+    result = await auth.login(
+        session,
+        settings,
+        credentials,
+        sandbox_mode=app_settings.sandbox_mode,
+        clock=clock,
+    )
     if result is None:
         raise AppError(
             401,
@@ -116,9 +127,24 @@ async def login(
 
 @router.post("/auth/refresh", dependencies=[Depends(reject_cross_origin)])
 async def refresh(
-    response: Response, session: Database, settings: Settings, refresh_token: RefreshCookie = None
+    response: Response,
+    session: Database,
+    settings: Settings,
+    app_settings: AppConfig,
+    clock: Clock,
+    refresh_token: RefreshCookie = None,
 ) -> LoginResponse:
-    result = await auth.refresh(session, settings, refresh_token) if refresh_token else None
+    result = (
+        await auth.refresh(
+            session,
+            settings,
+            refresh_token,
+            sandbox_mode=app_settings.sandbox_mode,
+            clock=clock,
+        )
+        if refresh_token
+        else None
+    )
     if result is None:
         raise AppError(
             401,
@@ -201,6 +227,56 @@ ApproverShop = Annotated[
     ShopContext,
     Depends(require_shop_roles(Role.APPROVER), scope="function"),
 ]
+
+
+async def require_org_admin(
+    response: Response,
+    session_factory: SessionFactory,
+    settings: Settings,
+    credentials: Bearer,
+) -> OrgAdminContext:
+    async with session_factory() as session:
+        user_id = (
+            await auth.authenticated_user(session, settings, credentials.credentials)
+            if credentials
+            else None
+        )
+        if user_id is None:
+            raise AppError(
+                401,
+                "AUTH_REQUIRED",
+                "请先登录。",
+                detail="Authentication required",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        admin_ctx = await auth.get_org_admin_context(session, user_id)
+        if admin_ctx is None:
+            raise AppError(
+                403,
+                "ORG_ADMIN_REQUIRED",
+                "仅组织管理员可执行此操作。",
+                detail="Organization administrator role required",
+            )
+    response.headers["Cache-Control"] = "no-store"
+    return admin_ctx
+
+
+async def require_sandbox_admin(
+    app_settings: AppConfig,
+    admin: Annotated[OrgAdminContext, Depends(require_org_admin)],
+) -> OrgAdminContext:
+    if not app_settings.sandbox_mode:
+        raise AppError(
+            403,
+            "SANDBOX_MODE_DISABLED",
+            "当前运行环境未启用本地业务沙箱，已禁止沙箱与故障模拟操作。",
+            detail="Sandbox management is disabled outside local sandbox mode",
+        )
+    return admin
+
+
+OrgAdmin = Annotated[OrgAdminContext, Depends(require_org_admin, scope="function")]
+SandboxAdmin = Annotated[OrgAdminContext, Depends(require_sandbox_admin, scope="function")]
 
 
 @router.get("/shops/{shop_id}")
