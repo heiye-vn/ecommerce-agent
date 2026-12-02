@@ -30,9 +30,9 @@
 
 .page h1 {
   margin: 0 0 6px;
-  font-size: 32px;
-  font-weight: 550;
-  line-height: 1.24;
+  font-size: 28px;
+  font-weight: 500;
+  line-height: 1.28;
 }
 
 .summary {
@@ -50,7 +50,7 @@
   background: #c1fbd4;
   color: #14532d;
   font-size: 13px;
-  font-weight: 600;
+  font-weight: 550;
   white-space: nowrap;
 }
 
@@ -85,7 +85,7 @@
 
 .cardHeader h2 {
   margin: 0;
-  font-size: 17px;
+  font-size: 16px;
   font-weight: 550;
 }
 

@@ -1,6 +1,6 @@
 import { SearchOutlined } from "@ant-design/icons"
 import { useQueryClient } from "@tanstack/react-query"
-import { Alert, App as AntApp, Button, Input, Spin, Table } from "antd"
+import { Alert, App as AntApp, Button, Input, Select, Spin, Table } from "antd"
 import type { TableColumnsType } from "antd"
 import { useState } from "react"
 import { Link, useParams } from "react-router-dom"
@@ -86,15 +86,19 @@ function ApprovalQueue(props: PageProps) {
   const isApprover = props.shopRoles.includes("approver")
   const [scope, setScope] = useState<ApprovalScope>(isApprover ? "pending_for_me" : "requested_by_me")
   const [search, setSearch] = useState("")
+  const [actionFilter, setActionFilter] = useState("")
+  const [createdDate, setCreatedDate] = useState("")
   const query = useApprovalsQuery(props, scope)
   const ready = query.isSuccess
   const rows = ready ? query.data : []
   const term = search.trim().toLowerCase()
   const filtered = rows.filter(row => (
-    row.approval_no.toLowerCase().includes(term)
-    || row.resource_no.toLowerCase().includes(term)
-    || row.resource_name.toLowerCase().includes(term)
-    || (row.sku_code ?? "").toLowerCase().includes(term)
+    (row.approval_no.toLowerCase().includes(term)
+      || row.resource_no.toLowerCase().includes(term)
+      || row.resource_name.toLowerCase().includes(term)
+      || (row.sku_code ?? "").toLowerCase().includes(term))
+    && (!actionFilter || row.action_type === actionFilter)
+    && (!createdDate || new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Shanghai" }).format(new Date(row.created_at)) === createdDate)
   ))
 
   const columns: TableColumnsType<ApprovalSummary> = [
@@ -205,6 +209,28 @@ function ApprovalQueue(props: PageProps) {
             value={search}
             disabled={!ready}
             onChange={e => setSearch(e.target.value)}
+          />
+          <Select
+            aria-label="操作类型"
+            value={actionFilter}
+            disabled={!ready}
+            virtual={false}
+            style={{ width: 148 }}
+            options={[
+              { value: "", label: "全部操作类型" },
+              { value: "promotion_publish", label: "促销发布" },
+              { value: "refund_create", label: "订单退款" },
+              { value: "price_change", label: "商品调价" },
+            ]}
+            onChange={setActionFilter}
+          />
+          <Input
+            aria-label="提交日期"
+            type="date"
+            value={createdDate}
+            disabled={!ready}
+            onChange={e => setCreatedDate(e.target.value)}
+            style={{ width: 152 }}
           />
           <span className={styles.identityHint}>当前身份：{props.userName}</span>
         </div>

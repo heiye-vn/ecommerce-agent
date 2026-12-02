@@ -39,9 +39,9 @@
 
 .page h1 {
   margin: 0 0 6px;
-  font-size: 36px;
-  font-weight: 550;
-  line-height: 1.22;
+  font-size: 28px;
+  font-weight: 500;
+  line-height: 1.28;
 }
 
 .summary {
@@ -145,7 +145,7 @@
 .pill {
   display: inline-flex;
   align-items: center;
-  padding: 2px 10px;
+  padding: 3px 10px;
   border-radius: 9999px;
   font-size: 12px;
   font-weight: 550;
@@ -176,8 +176,8 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  height: 30px;
-  padding: 0 12px;
+  height: 32px;
+  padding: 0 14px;
   border: 1px solid #d4d4d8;
   border-radius: 9999px;
   background: #ffffff;
@@ -186,6 +186,7 @@
   font-weight: 500;
   cursor: pointer;
   text-decoration: none;
+  transition: border-color 150ms ease, background-color 150ms ease, color 150ms ease;
 }
 
 .actionPill:hover {

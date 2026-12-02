@@ -3,15 +3,17 @@ import { useQueryClient } from "@tanstack/react-query"
 import { Alert, App as AntApp, Button, Form, Input, InputNumber, Modal, Select, Spin, Table } from "antd"
 import type { TableColumnsType } from "antd"
 import { useEffect, useState } from "react"
-import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom"
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom"
 
 import { ApiError } from "../../api/client"
 import {
   applyInventoryMovementRequest,
   cancelPriceChangeRequest,
   submitPriceChangeRequest,
+  updateCatalogSkuRequest,
   useCatalogHealthQuery,
   useCatalogQuery,
+  useCatalogSkuDetailQuery,
   useInventoryMovementsQuery,
   useInventoryOverviewQuery,
   usePriceChangeDetailQuery,
@@ -102,46 +104,84 @@ function signedDelta(delta: number) {
   return String(delta)
 }
 
-const columns: TableColumnsType<CatalogSku> = [
-  {
-    title: "商品 / 规格", width: "28%", dataIndex: "product_name", rowScope: "row",
-    render: (name: string, sku) => (
-      <div className={styles.product}>
-        <span className={styles.productIcon} aria-hidden="true"><InboxOutlined /></span>
-        <div className={styles.productText}>
-          <strong title={name}>{name}</strong>
-          <span title={sku.category}>{sku.category}</span>
+function buildCatalogColumns(
+  onInspectInventory: (skuCode: string) => void,
+): TableColumnsType<CatalogSku> {
+  return [
+    {
+      title: "商品 / 规格", width: "26%", dataIndex: "product_name", rowScope: "row",
+      render: (name: string, sku) => (
+        <div className={styles.product}>
+          <span className={styles.productIcon} aria-hidden="true"><InboxOutlined /></span>
+          <div className={styles.productText}>
+            <strong title={name}>{name}</strong>
+            <span title={sku.category}>
+              {sku.spu_code ? `${sku.spu_code} · ` : ""}
+              {sku.spec ? `${sku.spec} · ` : ""}
+              {sku.category}
+            </span>
+          </div>
         </div>
-      </div>
-    ),
-  },
-  { title: "SKU 编码", width: "15%", dataIndex: "sku_code", ellipsis: true, className: styles.code },
-  {
-    title: "商品状态", width: "12%", dataIndex: "status",
-    render: (status: string) => <span className={status === "active" ? styles.activePill : styles.pill}>
-      {statusLabels[productStatus(status)]}
-    </span>,
-  },
-  {
-    title: "当前售价", width: "12%", dataIndex: "current_price", align: "right", className: styles.number,
-    render: (price: string) => `¥${yuan.format(Number(price))}`,
-  },
-  {
-    title: "可售库存", width: "11%", dataIndex: "available_qty", align: "right", className: styles.number,
-    render: quantityCell,
-  },
-  {
-    title: "预占库存", width: "11%", dataIndex: "reserved_qty", align: "right", className: styles.number,
-    render: quantityCell,
-  },
-  {
-    title: "库存提示", width: "11%", dataIndex: "available_qty", key: "inventoryStatus",
-    render: (quantity: number | null) => {
-      const status = inventoryStatus(quantity)
-      return <span className={status === "available" ? styles.inventoryPill : styles.pill}>{inventoryLabels[status]}</span>
+      ),
     },
-  },
-]
+    { title: "SKU 编码", width: "13%", dataIndex: "sku_code", ellipsis: true, className: styles.code },
+    {
+      title: "商品状态", width: "10%", dataIndex: "status",
+      render: (status: string) => <span className={status === "active" ? styles.activePill : styles.pill}>
+        {statusLabels[productStatus(status)]}
+      </span>,
+    },
+    {
+      title: "当前售价", width: "11%", dataIndex: "current_price", align: "right", className: styles.number,
+      render: (price: string) => `¥${yuan.format(Number(price))}`,
+    },
+    {
+      title: "可售库存", width: "10%", dataIndex: "available_qty", align: "right", className: styles.number,
+      render: quantityCell,
+    },
+    {
+      title: "预占库存", width: "10%", dataIndex: "reserved_qty", align: "right", className: styles.number,
+      render: quantityCell,
+    },
+    {
+      title: "库存提示", width: "10%", dataIndex: "available_qty", key: "inventoryStatus",
+      render: (quantity: number | null) => {
+        const status = inventoryStatus(quantity)
+        return <span className={status === "available" ? styles.inventoryPill : styles.pill}>{inventoryLabels[status]}</span>
+      },
+    },
+    {
+      title: "操作", width: "10%", key: "actions", align: "right",
+      render: (_, sku) => {
+        const isLow = sku.available_qty !== null && sku.available_qty < 30 && sku.status === "active"
+        if (isLow) {
+          return (
+            <button
+              type="button"
+              className={styles.backLink}
+              style={{ height: 28, padding: "0 10px", fontSize: 12, cursor: "pointer" }}
+              onClick={() => onInspectInventory(sku.sku_code)}
+            >
+              查看库存
+            </button>
+          )
+        }
+        return sku.sku_id ? (
+          <Link className={styles.actionLink} to={`/catalog/${sku.sku_id}`}>查看详情</Link>
+        ) : (
+          <button
+            type="button"
+            className={styles.actionLink}
+            style={{ border: 0, background: "transparent", cursor: "pointer", padding: 0 }}
+            onClick={() => onInspectInventory(sku.sku_code)}
+          >
+            查看库存
+          </button>
+        )
+      },
+    },
+  ]
+}
 
 const movementColumns: TableColumnsType<InventoryMovementItem> = [
   {
@@ -204,6 +244,7 @@ function InventoryWorkspace({
   const queryClient = useQueryClient()
   const [selectedSku, setSelectedSku] = useState(initialSku ?? "")
   const [movementType, setMovementType] = useState("")
+  const [movementDays, setMovementDays] = useState<number | undefined>(undefined)
   const [modalOpen, setModalOpen] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [modalError, setModalError] = useState<string | null>(null)
@@ -221,7 +262,7 @@ function InventoryWorkspace({
     : items[0]?.sku_code ?? ""
   const currentSnapshot = items.find(item => item.sku_code === activeSku) ?? null
   const lowStockItems = items.filter(item => item.low_stock)
-  const movementsQuery = useInventoryMovementsQuery(props, activeSku, movementType, Boolean(activeSku))
+  const movementsQuery = useInventoryMovementsQuery(props, activeSku, movementType, Boolean(activeSku), movementDays)
   const canOperate = shopRoles.includes("operator") || shopRoles.includes("admin")
 
   function openMutationModal() {
@@ -351,6 +392,18 @@ function InventoryWorkspace({
                     ...Object.entries(movementLabels).map(([value, label]) => ({ value, label })),
                   ]}
                   onChange={setMovementType}
+                />
+                <Select
+                  className={styles.filterCompact}
+                  aria-label="流水时间范围"
+                  value={movementDays ?? 0}
+                  virtual={false}
+                  options={[
+                    { value: 0, label: "全部时间" },
+                    { value: 7, label: "最近 7 天" },
+                    { value: 30, label: "最近 30 天" },
+                  ]}
+                  onChange={val => setMovementDays(val === 0 ? undefined : val)}
                 />
                 {movementsQuery.isSuccess && (
                   <span className={styles.shopCount}>共 {movementsQuery.data.length} 条记录</span>
@@ -746,7 +799,7 @@ function PriceChangeDetailView({
           <div className={styles.inventoryGrid}>
             <section className={styles.sideCard} aria-labelledby="price-timeline-heading">
               <div className={styles.detailHeader} style={{ marginBottom: 12 }}>
-                <h2 id="price-timeline-heading" style={{ margin: 0, fontSize: 16 }}>执行时间线</h2>
+                <h2 id="price-timeline-heading" style={{ margin: 0, fontSize: 16, fontWeight: 550 }}>执行时间线</h2>
                 <span className={styles.pill}>{detail.request_no}</span>
               </div>
               <ol className={styles.timeline}>
@@ -763,7 +816,7 @@ function PriceChangeDetailView({
             </section>
 
             <aside className={styles.sideCard} aria-labelledby="price-step-heading">
-              <h2 id="price-step-heading" style={{ margin: "0 0 12px", fontSize: 16 }}>价格与下一步</h2>
+              <h2 id="price-step-heading" style={{ margin: "0 0 12px", fontSize: 16, fontWeight: 550 }}>价格与下一步</h2>
               <dl className={styles.priceFactList}>
                 <div><dt>原审批价</dt><dd>¥{detail.old_price}</dd></div>
                 <div><dt>拟调整售价</dt><dd>¥{detail.new_price}</dd></div>
@@ -1074,10 +1127,318 @@ function CatalogHealthWorkspace({
   )
 }
 
+function SkuDetailAndEditView({
+  skuId,
+  editing,
+  ...props
+}: CatalogPageProps & { skuId: string; editing: boolean }) {
+  const { message } = AntApp.useApp()
+  const navigate = useNavigate()
+  const queryClient = useQueryClient()
+  const valid = /^[1-9]\d{0,9}$/.test(skuId) && Number(skuId) <= 2_147_483_647
+  const detailQuery = useCatalogSkuDetailQuery(props, skuId, valid)
+  const detail = detailQuery.isSuccess ? detailQuery.data : undefined
+  const shopRoles = props.shopRoles ?? ["operator"]
+  const canOperate = shopRoles.includes("operator") || shopRoles.includes("admin")
+
+  const [productName, setProductName] = useState("")
+  const [category, setCategory] = useState("")
+  const [spec, setSpec] = useState("")
+  const [skuStatus, setSkuStatus] = useState<"active" | "inactive">("active")
+  const [saving, setSaving] = useState(false)
+  const [saveError, setSaveError] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!detail) return
+    setProductName(detail.product_name)
+    setCategory(detail.category)
+    setSpec(detail.spec ?? "")
+    setSkuStatus(detail.status === "inactive" ? "inactive" : "active")
+  }, [detail])
+
+  async function handleSaveProfile(event: React.FormEvent) {
+    event.preventDefault()
+    if (!detail) return
+    if (!productName.trim() || !category.trim()) {
+      setSaveError("请完整填写商品名称和所属分类。")
+      return
+    }
+    setSaveError(null)
+    setSaving(true)
+    try {
+      await updateCatalogSkuRequest(props, detail.sku_id, {
+        product_name: productName.trim(),
+        category: category.trim(),
+        spec: spec.trim() || null,
+        status: skuStatus,
+      })
+      await queryClient.invalidateQueries({ queryKey: ["shop", props.shopId, "catalog"] })
+      await queryClient.invalidateQueries({ queryKey: ["shop", props.shopId, "inventory"] })
+      message?.success?.(`已保存 ${detail.sku_code} 商品资料`)
+      navigate(`/catalog/${detail.sku_id}`)
+    } catch (error) {
+      setSaveError(error instanceof ApiError ? error.message : "保存商品资料失败，请稍后重试。")
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <main className={styles.page}>
+      <nav className={styles.breadcrumb} aria-label="面包屑">
+        <Link to="/">运营工作台</Link><span aria-hidden="true">/</span>
+        <Link to="/catalog">商品运营</Link><span aria-hidden="true">/</span>
+        {editing && detail ? (
+          <>
+            <Link to={`/catalog/${detail.sku_id}`}>商品详情</Link>
+            <span aria-hidden="true">/</span>
+            <strong aria-current="page">编辑商品资料</strong>
+          </>
+        ) : (
+          <strong aria-current="page">{editing ? "编辑商品资料" : "商品详情"}</strong>
+        )}
+      </nav>
+
+      <div className={styles.detailHeader}>
+        <div>
+          <h1>{editing ? "编辑商品资料" : "商品详情"}</h1>
+          <p className={styles.summary}>
+            {detail
+              ? `${detail.product_name}${detail.spec ? ` · ${detail.spec}` : ""} · ${detail.sku_code} · ${detail.shop_name}`
+              : "查看单品价格、近 7 日销量、库存快照与关联活动。"}
+          </p>
+        </div>
+        <div className={styles.headerActions}>
+          {!editing && detail && canOperate && (
+            <>
+              <Button type="primary" onClick={() => navigate(`/catalog?tab=pricing&sku=${detail.sku_code}`)}>
+                发起调价
+              </Button>
+              <Button onClick={() => navigate(`/catalog/${detail.sku_id}/edit`)}>
+                编辑商品资料
+              </Button>
+            </>
+          )}
+          <Link className={styles.backLink} to={editing && detail ? `/catalog/${detail.sku_id}` : "/catalog"}>
+            {editing && detail ? "返回商品详情" : "返回列表"}
+          </Link>
+        </div>
+      </div>
+
+      {!valid || !detail ? (
+        <div className={styles.feedback}>
+          {valid && (detailQuery.isPending || detailQuery.isRefetching) ? (
+            <span role="status"><Spin size="small" /> 正在加载商品详情</span>
+          ) : (
+            <Alert
+              type="warning"
+              showIcon
+              message={!valid ? "当前店铺没有找到该商品" : "加载商品详情失败"}
+              action={<Button onClick={() => { void detailQuery.refetch() }}>重试</Button>}
+            />
+          )}
+        </div>
+      ) : editing ? (
+        <div className={styles.pricingGrid}>
+          <section className={styles.sideCard} aria-labelledby="edit-profile-heading">
+            <div className={styles.cardHeader}>
+              <h2 id="edit-profile-heading">商品与 SKU 资料</h2>
+              <span className={styles.pill}>{detail.shop_name}</span>
+            </div>
+            <form className={styles.editFormGrid} onSubmit={event => { void handleSaveProfile(event) }}>
+              {saveError && (
+                <div className={styles.fullSpan}>
+                  <Alert type="error" showIcon message={saveError} />
+                </div>
+              )}
+              <label className={`${styles.fieldLabel} ${styles.fullSpan}`}>
+                SPU 商品名称
+                <Input
+                  aria-label="SPU 商品名称"
+                  value={productName}
+                  onChange={event => setProductName(event.target.value)}
+                  maxLength={120}
+                />
+              </label>
+              <label className={`${styles.fieldLabel} ${styles.fullSpan}`}>
+                商品分类
+                <Input
+                  aria-label="商品分类"
+                  value={category}
+                  onChange={event => setCategory(event.target.value)}
+                  maxLength={120}
+                />
+              </label>
+              <label className={styles.fieldLabel}>
+                销售规格
+                <Input
+                  aria-label="销售规格"
+                  value={spec}
+                  onChange={event => setSpec(event.target.value)}
+                  placeholder="例如：500 mL / 米白"
+                  maxLength={120}
+                />
+              </label>
+              <label className={styles.fieldLabel}>
+                SKU 编码
+                <Input value={detail.sku_code} disabled />
+              </label>
+              <label className={`${styles.fieldLabel} ${styles.fullSpan}`}>
+                销售状态
+                <Select<"active" | "inactive">
+                  aria-label="销售状态"
+                  value={skuStatus}
+                  onChange={setSkuStatus}
+                  options={[
+                    { value: "active", label: "在售" },
+                    { value: "inactive", label: "已下架" },
+                  ]}
+                />
+              </label>
+              <div className={styles.fullSpan} style={{ display: "flex", gap: 10 }}>
+                <Button type="primary" htmlType="submit" loading={saving}>保存商品资料</Button>
+                <Button onClick={() => navigate(`/catalog/${detail.sku_id}`)}>取消</Button>
+              </div>
+            </form>
+          </section>
+
+          <aside className={styles.sideStack}>
+            <section className={styles.sideCard}>
+              <div className={styles.cardHeader}><h2>关联信息</h2></div>
+              <dl className={styles.priceFactList}>
+                <div><dt>店铺</dt><dd>{detail.shop_name}</dd></div>
+                <div><dt>SPU 编号</dt><dd>{detail.spu_code}</dd></div>
+                <div><dt>当前售价</dt><dd>¥{yuan.format(Number(detail.current_price))}</dd></div>
+                <div><dt>可售库存</dt><dd>{quantityCell(detail.available_qty)}</dd></div>
+              </dl>
+            </section>
+            <section className={styles.sideCard}>
+              <div className={styles.cardHeader}><h2>修改范围</h2></div>
+              <div className={styles.hintBox}>
+                仅修改当前店铺的商品与 SKU 基础资料。修改售价走调价审批；库存变动仍按库存流水追踪。
+              </div>
+            </section>
+          </aside>
+        </div>
+      ) : (
+        <>
+          <dl className={styles.snapshotBand}>
+            <div className={styles.snapshotHighlight}>
+              <dt>当前售价</dt>
+              <dd>¥{yuan.format(Number(detail.current_price))}</dd>
+              <span>当前生效价格</span>
+            </div>
+            <div>
+              <dt>最近 7 天销量</dt>
+              <dd>{detail.sales_7d_units} 件</dd>
+              <span>
+                {detail.sales_start_date && detail.sales_end_date
+                  ? `${detail.sales_start_date.slice(5)} 至 ${detail.sales_end_date.slice(5)} 支付件数`
+                  : "按支付口径"}
+              </span>
+            </div>
+            <div>
+              <dt>可售库存</dt>
+              <dd>{quantityCell(detail.available_qty)}</dd>
+              <span>实时库存快照</span>
+            </div>
+            <div>
+              <dt>预占库存</dt>
+              <dd>{quantityCell(detail.reserved_qty)}</dd>
+              <span>不计入可售量</span>
+            </div>
+          </dl>
+
+          <div className={styles.pricingGrid}>
+            <section className={styles.sideCard} aria-labelledby="sku-profile-heading">
+              <div className={styles.cardHeader}>
+                <h2 id="sku-profile-heading">商品资料</h2>
+                <span className={detail.status === "active" ? styles.activePill : styles.pill}>
+                  {statusLabels[productStatus(detail.status)]}
+                </span>
+              </div>
+              <dl className={styles.detailSpecGrid}>
+                <div><dt>SPU 编号</dt><dd>{detail.spu_code}</dd></div>
+                <div><dt>SKU 编码</dt><dd>{detail.sku_code}</dd></div>
+                <div><dt>商品名称</dt><dd>{detail.product_name}</dd></div>
+                <div><dt>销售规格</dt><dd>{detail.spec || "默认规格"}</dd></div>
+                <div><dt>分类</dt><dd>{detail.category}</dd></div>
+                <div><dt>店铺</dt><dd>{detail.shop_name}</dd></div>
+                <div><dt>成本</dt><dd>¥{yuan.format(Number(detail.cost))}</dd></div>
+                <div>
+                  <dt>销售状态</dt>
+                  <dd>
+                    <span className={detail.status === "active" ? styles.activePill : styles.pill}>
+                      {statusLabels[productStatus(detail.status)]}
+                    </span>
+                  </dd>
+                </div>
+              </dl>
+            </section>
+
+            <aside className={styles.sideStack}>
+              <section className={styles.sideCard} aria-labelledby="sku-checks-heading">
+                <div className={styles.cardHeader}><h2 id="sku-checks-heading">资料检查</h2></div>
+                <ul className={styles.checkList}>
+                  {detail.checks.map(chk => (
+                    <li key={chk.title} className={styles.checkItem}>
+                      <span className={chk.ok ? styles.checkDotOk : styles.checkDotWarn} aria-hidden="true">
+                        {chk.ok ? "✓" : "!"}
+                      </span>
+                      <div className={styles.healthCellText}>
+                        <strong>{chk.title}</strong>
+                        <span>{chk.detail}</span>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              </section>
+
+              <section className={styles.sideCard} aria-labelledby="sku-promos-heading">
+                <div className={styles.cardHeader}>
+                  <h2 id="sku-promos-heading">关联活动</h2>
+                  <span className={styles.pill}>{detail.promotions.length} 项</span>
+                </div>
+                {detail.promotions.length === 0 ? (
+                  <p className={styles.summary}>当前 SKU 暂无关联促销活动。</p>
+                ) : (
+                  detail.promotions.map(promo => (
+                    <div key={promo.id} className={styles.promoBriefRow}>
+                      <div className={styles.healthCellText}>
+                        <strong>{promo.name}</strong>
+                        <span>{promo.promotion_no} · V{promo.version} · ¥{promo.promotion_price}</span>
+                      </div>
+                      <Link className={styles.actionLink} to={`/promotions/${promo.id}`}>
+                        查看促销详情
+                      </Link>
+                    </div>
+                  ))
+                )}
+              </section>
+            </aside>
+          </div>
+        </>
+      )}
+    </main>
+  )
+}
+
 export default function CatalogPage(props: CatalogPageProps) {
-  const { requestId } = useParams()
+  const { requestId, skuId } = useParams()
+  const location = useLocation()
   if (requestId !== undefined) {
     return <PriceChangeDetailView key={`${props.shopId}/prc/${requestId}`} requestId={requestId} {...props} />
+  }
+  if (skuId !== undefined) {
+    const editing = location.pathname.endsWith("/edit")
+    return (
+      <SkuDetailAndEditView
+        key={`${props.shopId}/sku/${skuId}/${editing ? "edit" : "view"}`}
+        skuId={skuId}
+        editing={editing}
+        {...props}
+      />
+    )
   }
   return <CatalogWorkspace key={props.shopId} {...props} />
 }
@@ -1155,13 +1516,20 @@ function CatalogWorkspace(props: CatalogPageProps) {
             <Button onClick={clearFilters}>清除筛选</Button>
           </div>
 
+  const columns = buildCatalogColumns(skuCode => handleJumpToTab("inventory", skuCode))
+
   return (
     <main className={styles.page}>
       <nav className={styles.breadcrumb} aria-label="面包屑">
         <Link to="/">运营工作台</Link><span aria-hidden="true">/</span><span aria-current="page">商品运营</span>
       </nav>
-      <h1>商品运营</h1>
-      <p className={styles.summary}>查看当前店铺的商品、规格、库存快照与不可变库存流水。</p>
+      <div className={styles.headerRow}>
+        <div>
+          <h1>商品运营</h1>
+          <p className={styles.summary}>查看当前店铺的商品、规格、库存快照与不可变库存流水。</p>
+        </div>
+        <Button onClick={() => setActiveTab("inventory")}>查看库存预警</Button>
+      </div>
 
       <div className={styles.viewTabs} role="tablist" aria-label="商品运营子视图">
         <button

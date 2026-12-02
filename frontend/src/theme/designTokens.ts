@@ -11,6 +11,9 @@ export const designTokens: ThemeConfig = {
     borderRadius: 8,
     fontFamily: "Inter Variable, Inter, Helvetica, Arial, sans-serif",
     fontSize: 16,
+    colorLink: "#000000",
+    colorLinkHover: "#000000",
+    colorLinkActive: "#000000",
   },
   components: {
     Button: {

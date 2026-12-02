@@ -1,11 +1,13 @@
 import {
   ArrowUpOutlined,
+  BranchesOutlined,
   CheckOutlined,
   DeleteOutlined,
   EditOutlined,
   FileTextOutlined,
   HistoryOutlined,
   PlusOutlined,
+  ReloadOutlined,
   ThunderboltOutlined,
 } from "@ant-design/icons"
 import { useQueryClient } from "@tanstack/react-query"
@@ -19,20 +21,24 @@ import {
   cancelPromotionRequest,
   cancelRefundRequest,
   deleteAgentSessionRequest,
+  fetchAgentSessionCheckpoints,
   fetchAgentSessionDetail,
   fetchAgentSessions,
   renameAgentSessionRequest,
   submitPriceChangeRequest,
   submitPromotionRequest,
   submitRefundRequest,
+  type AgentSessionCheckpointsResponse,
   type AgentSessionSummary,
+  type ApprovalResolutionSummary,
+  type ConversationMemorySummary,
   type KnowledgeCitationItem,
   type PriceChangeSubmitResponse,
   type PromotionSubmitResponse,
   type RefundSubmitResponse,
   type ResearchActionHint,
 } from "../../api/queries"
-import type { ShopReadProps } from "../../auth"
+import type { ShopAccess, ShopReadProps } from "../../auth"
 import RichMessage from "../../components/RichMessage"
 import styles from "./index.module.css"
 
@@ -144,6 +150,8 @@ type AnalyticsResearchReport = {
   suggestions: string[]
   methodology: string
   data_window?: string | null
+  orchestration_mode?: "single" | "supervisor"
+  delegated_agents?: string[]
   tools_used: string[]
   tool_traces: ResearchToolTraceItem[]
   action_hints?: ResearchActionHint[]
@@ -171,6 +179,7 @@ type Answer = {
     | "refund_blocked"
     | "refund_submitted"
     | "knowledge_qa"
+    | "approval_resumed"
   message: string
   session_id?: number | null
   task_id?: number | null
@@ -185,13 +194,18 @@ type Answer = {
   refund?: RefundPreview | null
   refund_submission?: RefundSubmitResponse | null
   knowledge?: KnowledgeQaResult | null
+  approval_resolution?: ApprovalResolutionSummary | null
+  workflow_thread_id?: string | null
+  workflow_status?: "interrupted" | "resumed_approved" | "resumed_rejected" | "cancelled" | null
+  memory_summary?: ConversationMemorySummary | null
 }
 
 type Failure = { kind: "expired" | "denied" | "unavailable"; message?: string }
-type Turn = { question: string; answer: Answer | null }
+type Turn = { question?: string; answer: Answer | null }
 const example = "查一下 SKU-001 最近 7 天销量"
 const researchExample = "帮我盘一下库存周转慢的商品，顺便看看这周哪些 SKU 卖得最好"
 const healthExample = "帮我检查当前店铺商品资料异常，顺便出一版补货建议"
+const supervisorExample = "帮我盘一下库存周转慢的商品，同时看看有哪些异常订单并结合售后规则说明退款条件"
 const promotionExample = "帮我看看 SKU-001 最近 7 天销量，如果库存充足，就创建一个 8 折、持续 3 天的促销。"
 const priceChangeExample = "把 SKU-001 常规售价调到 189 元，原因调整冬季常规售价"
 const orderDiagExample = "帮我看下有哪些异常订单需要处理"
@@ -223,11 +237,26 @@ function formatSessionTime(value: string) {
 }
 
 function sessionStatusLabel(item: AgentSessionSummary) {
+  if (item.interrupted_workflows && item.interrupted_workflows > 0) return "待审批恢复"
   if (item.has_pending_plan) return "待确认方案"
   if (item.awaiting_follow_up === "promotion") return "待补全促销日期"
   if (item.awaiting_follow_up === "refund") return "待补全退款参数"
   if (item.awaiting_follow_up === "price_change") return "待补全调价参数"
   return null
+}
+
+function workflowStatusLabel(status: "interrupted" | "resumed_approved" | "resumed_rejected" | "cancelled") {
+  if (status === "interrupted") return "断点挂起待审批"
+  if (status === "resumed_approved") return "审批通过已恢复"
+  if (status === "resumed_rejected") return "审批驳回已恢复"
+  return "已撤回取消"
+}
+
+function resourceTypeLabel(resourceType: string) {
+  if (resourceType === "promotion") return "促销活动"
+  if (resourceType === "refund") return "订单退款"
+  if (resourceType === "price_change") return "商品调价"
+  return resourceType
 }
 
 function parseUrlSessionId(raw: string | null): number | null {
@@ -236,7 +265,16 @@ function parseUrlSessionId(raw: string | null): number | null {
   return Number.isSafeInteger(num) && num > 0 ? num : null
 }
 
-export default function AgentPage({ shopName, ...props }: ShopReadProps & { shopName: string }) {
+export default function AgentPage({
+  shopName,
+  shops,
+  onSelectShop,
+  ...props
+}: ShopReadProps & {
+  shopName: string
+  shops?: ShopAccess[]
+  onSelectShop?: (shopId: number) => void
+}) {
   const { message: toast } = AntApp.useApp()
   const queryClient = useQueryClient()
   const [searchParams, setSearchParams] = useSearchParams()
@@ -267,18 +305,30 @@ export default function AgentPage({ shopName, ...props }: ShopReadProps & { shop
   const [editingTitle, setEditingTitle] = useState("")
   const [mutatingSessionId, setMutatingSessionId] = useState<number | null>(null)
 
+  const [traceOpen, setTraceOpen] = useState(false)
+  const [traceLoading, setTraceLoading] = useState(false)
+  const [traceError, setTraceError] = useState<string | null>(null)
+  const [checkpointData, setCheckpointData] = useState<AgentSessionCheckpointsResponse | null>(null)
+  const [memorySummary, setMemorySummary] = useState<ConversationMemorySummary | null>(null)
+  const [memoryExpanded, setMemoryExpanded] = useState(false)
+
   const active = useRef<AbortController | null>(null)
   const threadRef = useRef<HTMLDivElement | null>(null)
   const handledUrlSessionRef = useRef<number | null>(null)
 
   useEffect(() => () => active.current?.abort(), [])
 
-  // 切换店铺时收起历史抽屉与重命名态，避免残留跨店列表
+  // 切换店铺时收起历史抽屉与执行轨迹抽屉，避免残留跨店状态
   useEffect(() => {
     setHistoryOpen(false)
     setSessionList([])
     setSessionsError(null)
     setEditingSessionId(null)
+    setTraceOpen(false)
+    setCheckpointData(null)
+    setTraceError(null)
+    setMemorySummary(null)
+    setMemoryExpanded(false)
   }, [props.shopId])
 
   useEffect(() => {
@@ -346,11 +396,22 @@ export default function AgentPage({ shopName, ...props }: ShopReadProps & { shop
           } else {
             restoredTurns.push({ question: msg.content, answer: null })
           }
+        } else {
+          const ans = (msg.answer as Answer | null) ?? {
+            kind: "clarify",
+            message: msg.content,
+            session_id: detail.id,
+            tool_calls: 0,
+            sales: null,
+          }
+          restoredTurns.push({ answer: ans })
         }
       }
       setTurns(restoredTurns)
       setSessionId(detail.id)
       setSessionShopId(detail.shop_id)
+      setMemorySummary(detail.memory_summary ?? null)
+      setMemoryExpanded(false)
       const lastAnswer = restoredTurns[restoredTurns.length - 1]?.answer
       if (lastAnswer) {
         applyAnswerSideEffects(lastAnswer)
@@ -410,6 +471,26 @@ export default function AgentPage({ shopName, ...props }: ShopReadProps & { shop
   function openHistoryDrawer() {
     setHistoryOpen(true)
     void loadSessionList()
+  }
+
+  async function loadSessionCheckpoints(targetSessionId: number) {
+    setTraceLoading(true)
+    setTraceError(null)
+    try {
+      const data = await fetchAgentSessionCheckpoints(props, targetSessionId, 30)
+      setCheckpointData(data)
+    } catch (error) {
+      setTraceError(error instanceof ApiError ? error.message : "加载 LangGraph 执行轨迹失败。")
+    } finally {
+      setTraceLoading(false)
+    }
+  }
+
+  function openCheckpointDrawer(targetSessionId?: number) {
+    const idToLoad = targetSessionId ?? sessionId
+    if (idToLoad === null) return
+    setTraceOpen(true)
+    void loadSessionCheckpoints(idToLoad)
   }
 
   async function handleSaveRename(targetId: number) {
@@ -494,6 +575,9 @@ export default function AgentPage({ shopName, ...props }: ShopReadProps & { shop
       const completed = { question, answer }
       setTurns([...baseTurns, completed])
       applyAnswerSideEffects(answer)
+      if (answer.memory_summary) {
+        setMemorySummary(answer.memory_summary)
+      }
       if (answer.session_id) {
         handledUrlSessionRef.current = answer.session_id
         setSessionId(answer.session_id)
@@ -706,6 +790,11 @@ export default function AgentPage({ shopName, ...props }: ShopReadProps & { shop
     setActionError(null)
     setMessage("")
     setFailure(null)
+    setTraceOpen(false)
+    setCheckpointData(null)
+    setTraceError(null)
+    setMemorySummary(null)
+    setMemoryExpanded(false)
     if (searchParams.has("session")) {
       const nextParams = new URLSearchParams(searchParams)
       nextParams.delete("session")
@@ -724,6 +813,7 @@ export default function AgentPage({ shopName, ...props }: ShopReadProps & { shop
   const orderResult = answer?.order_result ?? null
   const knowledgeResult = answer?.knowledge ?? null
   const researchReport = answer?.analytics_report ?? null
+  const approvalResolution = answer?.approval_resolution ?? null
   const citations = knowledgeResult?.citations ?? []
   const selectedCitation = citations[selectedCitationIdx] ?? citations[0] ?? null
   const awaitingDate = answer?.kind === "promotion_clarify"
@@ -752,47 +842,62 @@ export default function AgentPage({ shopName, ...props }: ShopReadProps & { shop
     && !crossShopActive,
   )
 
-  const progressStage = submission || refundSubmission || priceSubmission
-    ? (submission?.status === "cancelled" || refundSubmission?.status === "cancelled" || priceSubmission?.status === "cancelled") ? 2 : 3
-    : answer?.kind === "promotion_preview" || answer?.kind === "refund_preview" || answer?.kind === "price_change_preview"
-      ? 2
-      : sales || promotion || refundPreview || pricePreview
-        ? 1
-        : 0
+  const progressStage = approvalResolution
+    ? 5
+    : submission || refundSubmission || priceSubmission
+      ? (submission?.status === "cancelled" || refundSubmission?.status === "cancelled" || priceSubmission?.status === "cancelled") ? 2 : 3
+      : answer?.kind === "promotion_preview" || answer?.kind === "refund_preview" || answer?.kind === "price_change_preview"
+        ? 2
+        : sales || promotion || refundPreview || pricePreview
+          ? 1
+          : 0
 
-  const headerTitle = submission
-    ? `${submission.sku_code} 促销审批`
-    : refundSubmission
-      ? `${refundSubmission.order_no} 退款审批`
-      : priceSubmission
-        ? `${priceSubmission.sku_code} 调价审批`
-        : pricePreview
-          ? `${pricePreview.sku_code} 调价方案`
-          : refundPreview
-            ? `${refundPreview.order_no} 退款方案`
-            : researchReport
-              ? researchReport.headline
-              : orderResult
-                ? "订单售后与异常排查"
-                : knowledgeResult && turn
-                  ? (turn.question.length > 22 ? `${turn.question.slice(0, 22)}…` : turn.question)
-                  : promotion
-                    ? `${promotion.sku_code} 促销方案`
-                    : sales
-                      ? `查询 ${sales.sku_code} 近 7 天销量`
-                      : "查数、促销、调价、售后与规则问答"
+  const headerTitle = approvalResolution
+    ? `${approvalResolution.approval_no} 审批恢复汇报`
+    : submission
+      ? `${submission.sku_code} 促销审批`
+      : refundSubmission
+        ? `${refundSubmission.order_no} 退款审批`
+        : priceSubmission
+          ? `${priceSubmission.sku_code} 调价审批`
+          : pricePreview
+            ? `${pricePreview.sku_code} 调价方案`
+            : refundPreview
+              ? `${refundPreview.order_no} 退款方案`
+              : researchReport
+                ? researchReport.headline
+                : orderResult
+                  ? "订单售后与异常排查"
+                  : knowledgeResult && turn
+                    ? (turn.question && turn.question.length > 22
+                      ? `${turn.question.slice(0, 22)}…`
+                      : (turn.question ?? "知识库规则问答"))
+                    : promotion
+                      ? `${promotion.sku_code} 促销方案`
+                      : sales
+                        ? `查询 ${sales.sku_code} 近 7 天销量`
+                        : "查数、促销、调价、售后与规则问答"
 
   const headerBadge = pending
     ? "流式回答中"
-    : submission || refundSubmission || priceSubmission
-      ? "待人工审批"
-      : promotion || refundPreview || pricePreview
-        ? "方案生成"
-        : researchReport
-          ? "多步只读分析"
-          : knowledgeResult
-            ? "知识库只读问答"
-            : "只读查询"
+    : approvalResolution
+      ? (approvalResolution.decision === "approved" ? "审批通过已恢复" : "审批已驳回")
+      : submission || refundSubmission || priceSubmission
+        ? "待人工审批"
+        : promotion || refundPreview || pricePreview
+          ? "方案生成"
+          : researchReport
+            ? (researchReport.orchestration_mode === "supervisor" ? "Supervisor 协同" : "多步只读分析")
+            : knowledgeResult
+              ? "知识库只读问答"
+              : "只读查询"
+
+  const originShopName = shops?.find(s => s.id === sessionShopId)?.name ?? "原店铺"
+
+  function prefillDraftEdit(template: string) {
+    setMessage(template)
+    toast?.info?.("已将当前方案参数填入输入框，请按需调整后发送。")
+  }
 
   return <main className={styles.page}>
     <nav className={styles.breadcrumb} aria-label="面包屑"><span>运营工作台</span><span aria-hidden="true">/</span><strong aria-current="page">Agent 对话</strong></nav>
@@ -800,6 +905,11 @@ export default function AgentPage({ shopName, ...props }: ShopReadProps & { shop
     <div className={styles.pageActions}>
       <p className={styles.summary}>用自然语言查询业务数据、检索运营规则，或生成促销、调价与退款方案提交人工审批。</p>
       <div className={styles.actionGroup}>
+        {sessionId !== null && !crossShopActive && (
+          <Button icon={<BranchesOutlined />} onClick={() => openCheckpointDrawer()} disabled={pending}>
+            执行轨迹
+          </Button>
+        )}
         <Button icon={<HistoryOutlined />} onClick={openHistoryDrawer} disabled={pending}>历史会话</Button>
         {turns.length > 0 && <Button icon={<PlusOutlined />} onClick={reset} disabled={pending}>新建会话</Button>}
       </div>
@@ -827,9 +937,49 @@ export default function AgentPage({ shopName, ...props }: ShopReadProps & { shop
               type="warning"
               showIcon
               message="当前已切换至其他店铺"
-              description="当前对话关联原店铺会话，继续发送或确认将被跨店拦截；如需在新店铺查询，请新建会话。"
-              action={<Button size="small" onClick={reset}>新建当前店铺会话</Button>}
+              description={`不能在当前店铺确认「${originShopName}」的会话方案，继续发送或确认将被跨店拦截；您可以切回原店铺继续操作，或新建当前店铺会话。`}
+              action={
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                  {onSelectShop && sessionShopId !== null && (
+                    <Button size="small" type="primary" onClick={() => onSelectShop(sessionShopId)}>
+                      切回{originShopName}
+                    </Button>
+                  )}
+                  <Button size="small" onClick={reset}>新建当前店铺会话</Button>
+                </div>
+              }
             />
+          )}
+          {memorySummary && (
+            <section className={styles.memoryBanner} aria-label="长对话记忆压缩">
+              <div className={styles.memoryHeader}>
+                <div className={styles.memoryTitleRow}>
+                  <span className={styles.pillApproved}>长对话记忆压缩</span>
+                  <span className={styles.memoryStats}>
+                    已压缩 {memorySummary.summarized_message_count} 条早期消息 · 保留最近 {memorySummary.window_size} 条原文
+                    {memorySummary.estimated_tokens_saved > 0 && ` · 省约 ${memorySummary.estimated_tokens_saved} tokens`}
+                  </span>
+                </div>
+                <Button
+                  size="small"
+                  aria-expanded={memoryExpanded}
+                  aria-label={memoryExpanded ? "收起记忆摘要" : "展开记忆摘要"}
+                  onClick={() => setMemoryExpanded(prev => !prev)}
+                >
+                  {memoryExpanded ? "收起摘要" : "展开摘要"}
+                </Button>
+              </div>
+              {memorySummary.key_entities.length > 0 && (
+                <div className={styles.tracePills}>
+                  {memorySummary.key_entities.map(ent => (
+                    <span key={ent} className={styles.traceTag}>{ent}</span>
+                  ))}
+                </div>
+              )}
+              {memoryExpanded && (
+                <pre className={styles.memoryText}>{memorySummary.summary_text}</pre>
+              )}
+            </section>
           )}
           {!turn && !loadingSessionDetail && <div className={styles.welcome}>
             <p>输入商品 SKU、订单号、运营规则问题或售后需求，或从下面的示例开始。</p>
@@ -837,6 +987,7 @@ export default function AgentPage({ shopName, ...props }: ShopReadProps & { shop
               <Button onClick={() => setMessage(example)}>{example}</Button>
               <Button onClick={() => setMessage(researchExample)}>试用周转与热销分析</Button>
               <Button onClick={() => setMessage(healthExample)}>商品资料巡检与补货建议</Button>
+              <Button onClick={() => setMessage(supervisorExample)}>多 Agent 复合分析（周转 + 异常订单 + 规则）</Button>
               <Button onClick={() => setMessage(promotionExample)}>试用促销方案预览</Button>
               <Button onClick={() => setMessage(priceChangeExample)}>试用商品调价方案</Button>
               <Button onClick={() => setMessage(orderDiagExample)}>查询异常订单</Button>
@@ -846,19 +997,23 @@ export default function AgentPage({ shopName, ...props }: ShopReadProps & { shop
           </div>}
           {earlierTurns.map((item, idx) => (
             <div key={`earlier-${idx}`} className={styles.earlierTurn}>
-              <p className={styles.bubble}>{item.question}</p>
+              {item.question && <p className={styles.bubble}>{item.question}</p>}
               {item.answer && (
                 <div className={styles.reply}>
                   <span className={styles.agentIcon} aria-hidden="true"><ThunderboltOutlined /></span>
                   <div className={styles.replyBody}>
-                    <span>运营 Agent</span>
+                    <span>
+                      {item.answer.kind === "approval_resumed"
+                        ? "运营 Agent · 审批恢复汇报"
+                        : "运营 Agent"}
+                    </span>
                     <RichMessage text={item.answer.message} />
                   </div>
                 </div>
               )}
             </div>
           ))}
-          {turn && <p className={styles.bubble}>{turn.question}</p>}
+          {turn?.question && <p className={styles.bubble}>{turn.question}</p>}
           {pending && (
             <div className={styles.streamReply} role="status">
               <div className={styles.reply}>
@@ -948,6 +1103,20 @@ export default function AgentPage({ shopName, ...props }: ShopReadProps & { shop
                     <Button type="primary" loading={submittingPlan} onClick={() => { void handleConfirmSubmit() }}>
                       确认并提交审批
                     </Button>
+                    <Button
+                      disabled={pending || submittingPlan}
+                      onClick={() => prefillDraftEdit(
+                        `调整 ${promotion.sku_code} 促销方案为 ${promotion.discount} 折、${(promotion.starts_at ?? "").slice(0, 10) || "待定日期"} 开始、持续 ${promotion.duration_days} 天`,
+                      )}
+                    >
+                      修改方案
+                    </Button>
+                    <Button
+                      disabled={pending || submittingPlan}
+                      onClick={() => { void submitQuestion("取消当前方案") }}
+                    >
+                      取消方案
+                    </Button>
                   </div>
                 )}
               </div>
@@ -981,6 +1150,11 @@ export default function AgentPage({ shopName, ...props }: ShopReadProps & { shop
                   )}
                   <Link className={styles.inlineLink} to={`/promotions/${submission.promotion_id}`}>查看活动详情</Link>
                   <Link className={styles.inlineLink} to={`/approvals/${submission.approval_id}`}>查看审批快照</Link>
+                  {sessionId !== null && (
+                    <Button size="small" icon={<BranchesOutlined />} onClick={() => openCheckpointDrawer()}>
+                      查看执行轨迹
+                    </Button>
+                  )}
                 </div>
               </div>
             </section>
@@ -1012,6 +1186,20 @@ export default function AgentPage({ shopName, ...props }: ShopReadProps & { shop
                   <div className={styles.submitActions}>
                     <Button type="primary" loading={submittingPlan} onClick={() => { void handleConfirmRefundSubmit() }}>
                       确认并提交退款审批
+                    </Button>
+                    <Button
+                      disabled={pending || submittingPlan}
+                      onClick={() => prefillDraftEdit(
+                        `修改订单 ${refundPreview.order_no} 退款方案：金额 ${refundPreview.proposed_amount} 元，原因：${refundPreview.reason}`,
+                      )}
+                    >
+                      修改方案
+                    </Button>
+                    <Button
+                      disabled={pending || submittingPlan}
+                      onClick={() => { void submitQuestion("取消当前方案") }}
+                    >
+                      取消方案
                     </Button>
                   </div>
                 )}
@@ -1045,6 +1233,11 @@ export default function AgentPage({ shopName, ...props }: ShopReadProps & { shop
                   )}
                   <Link className={styles.inlineLink} to={`/orders/refunds/${refundSubmission.refund_id}`}>查看退款详情</Link>
                   <Link className={styles.inlineLink} to={`/approvals/${refundSubmission.approval_id}`}>查看审批快照</Link>
+                  {sessionId !== null && (
+                    <Button size="small" icon={<BranchesOutlined />} onClick={() => openCheckpointDrawer()}>
+                      查看执行轨迹
+                    </Button>
+                  )}
                 </div>
               </div>
             </section>
@@ -1081,6 +1274,20 @@ export default function AgentPage({ shopName, ...props }: ShopReadProps & { shop
                     <Button type="primary" loading={submittingPlan} onClick={() => { void handleConfirmPriceChangeSubmit() }}>
                       确认并提交调价审批
                     </Button>
+                    <Button
+                      disabled={pending || submittingPlan}
+                      onClick={() => prefillDraftEdit(
+                        `把 ${pricePreview.sku_code} 售价调整为 ${pricePreview.proposed_price} 元，原因：${pricePreview.reason}`,
+                      )}
+                    >
+                      修改方案
+                    </Button>
+                    <Button
+                      disabled={pending || submittingPlan}
+                      onClick={() => { void submitQuestion("取消当前方案") }}
+                    >
+                      取消方案
+                    </Button>
                   </div>
                 )}
               </div>
@@ -1113,6 +1320,58 @@ export default function AgentPage({ shopName, ...props }: ShopReadProps & { shop
                   )}
                   <Link className={styles.inlineLink} to={`/catalog/price-changes/${priceSubmission.request_id}`}>查看调价详情</Link>
                   <Link className={styles.inlineLink} to={`/approvals/${priceSubmission.approval_id}`}>查看审批快照</Link>
+                  {sessionId !== null && (
+                    <Button size="small" icon={<BranchesOutlined />} onClick={() => openCheckpointDrawer()}>
+                      查看执行轨迹
+                    </Button>
+                  )}
+                </div>
+              </div>
+            </section>
+          )}
+
+          {answer?.kind === "approval_resumed" && approvalResolution && (
+            <section className={styles.result} aria-labelledby="approval-resumed-heading">
+              <div className={styles.resultHeader}>
+                <h3 id="approval-resumed-heading">审批结果自动恢复卡片</h3>
+                <span
+                  className={
+                    approvalResolution.decision === "approved"
+                      ? styles.pillApproved
+                      : styles.pillRejected
+                  }
+                >
+                  {approvalResolution.decision === "approved" ? "审批通过已恢复" : "审批已驳回"}
+                </span>
+              </div>
+              <dl className={styles.submissionGrid}>
+                <div><dt>审批单</dt><dd>{approvalResolution.approval_no}</dd></div>
+                <div><dt>关联单据</dt><dd>{resourceTypeLabel(approvalResolution.resource_type)} · {approvalResolution.resource_no}</dd></div>
+                <div><dt>审批人</dt><dd>{approvalResolution.approver_name}</dd></div>
+                <div><dt>恢复时间</dt><dd>{formatSessionTime(approvalResolution.resumed_at)}</dd></div>
+                {approvalResolution.job_no && (
+                  <div><dt>后台任务</dt><dd>{approvalResolution.job_no}</dd></div>
+                )}
+                <div><dt>工作流线程</dt><dd className={styles.monoCode}>{approvalResolution.thread_id}</dd></div>
+              </dl>
+              {approvalResolution.decision_comment && (
+                <p className={styles.idempotencyHint}>
+                  审批意见：{approvalResolution.decision_comment}
+                </p>
+              )}
+              <div className={styles.previewBody} style={{ paddingTop: 0 }}>
+                <div className={styles.submitActions}>
+                  <Link className={styles.inlineLink} to={`/approvals/${approvalResolution.approval_id}`}>
+                    查看审批详情
+                  </Link>
+                  {approvalResolution.job_no && (
+                    <Link className={styles.inlineLink} to="/jobs">查看任务中心</Link>
+                  )}
+                  {sessionId !== null && (
+                    <Button size="small" icon={<BranchesOutlined />} onClick={() => openCheckpointDrawer()}>
+                      查看执行轨迹
+                    </Button>
+                  )}
                 </div>
               </div>
             </section>
@@ -1168,11 +1427,28 @@ export default function AgentPage({ shopName, ...props }: ShopReadProps & { shop
               <section className={styles.result} aria-labelledby="research-report-heading">
                 <div className={styles.resultHeader}>
                   <h3 id="research-report-heading">{researchReport.headline}</h3>
-                  {researchReport.data_window && (
-                    <span className={styles.pill}>{researchReport.data_window}</span>
-                  )}
+                  <div className={styles.headerPills}>
+                    {researchReport.orchestration_mode === "supervisor" && (
+                      <span className={styles.pillApproved}>Supervisor 多 Agent 协作</span>
+                    )}
+                    {researchReport.data_window && (
+                      <span className={styles.pill}>{researchReport.data_window}</span>
+                    )}
+                  </div>
                 </div>
                 <div className={styles.previewBody}>
+                  {researchReport.orchestration_mode === "supervisor" &&
+                    researchReport.delegated_agents &&
+                    researchReport.delegated_agents.length > 0 && (
+                      <div className={styles.supervisorRow} aria-label="协作专家子图">
+                        <span className={styles.supervisorLabel}>委派子图：</span>
+                        {researchReport.delegated_agents.map(agentName => (
+                          <span key={agentName} className={styles.supervisorChip}>
+                            {agentName}
+                          </span>
+                        ))}
+                      </div>
+                    )}
                   <div className={styles.researchSection}>
                     <h4>数据库事实</h4>
                     <ul className={styles.researchList}>
@@ -1187,6 +1463,41 @@ export default function AgentPage({ shopName, ...props }: ShopReadProps & { shop
                       <ul className={styles.researchList}>
                         {researchReport.suggestions.map((item, idx) => (
                           <li key={idx}>{item}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                  {orderResult && orderResult.items.length > 0 && (
+                    <div className={styles.researchSection}>
+                      <h4>关联异常订单诊断（{orderResult.items.length} 笔）</h4>
+                      <ul className={styles.diagList}>
+                        {orderResult.items.map(item => (
+                          <li key={item.order_id} className={styles.diagItem}>
+                            <div className={styles.diagTop}>
+                              <strong>{item.order_no}</strong>
+                              <span>实付 ¥{item.paid_amount} · 可退 ¥{item.refundable_amount}</span>
+                            </div>
+                            <p>{item.exception_note ?? (item.can_refund ? "满足退款资格，可直接评估发起退款。" : item.refund_block_reason)}</p>
+                            <div className={styles.submitActions} style={{ marginTop: 6 }}>
+                              <Link className={styles.inlineLink} to={`/orders/${item.order_id}`}>查看订单详情</Link>
+                            </div>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                  {knowledgeResult && knowledgeResult.citations.length > 0 && (
+                    <div className={styles.researchSection}>
+                      <h4>命中规则引用（{knowledgeResult.citations.length} 条）</h4>
+                      <ul className={styles.citationList}>
+                        {knowledgeResult.citations.map(item => (
+                          <li key={item.chunk_id} className={styles.diagItem}>
+                            <div className={styles.diagTop}>
+                              <strong>《{item.title}》</strong>
+                              <span>{item.doc_no} · V{item.document_version}</span>
+                            </div>
+                            <p>{item.section_title} · {item.page_label}：{item.excerpt}</p>
+                          </li>
                         ))}
                       </ul>
                     </div>
@@ -1336,7 +1647,7 @@ export default function AgentPage({ shopName, ...props }: ShopReadProps & { shop
           </section>
         )}
 
-        {knowledgeResult ? (
+        {answer?.kind === "knowledge_qa" && knowledgeResult ? (
           <aside className={styles.facts} aria-labelledby="knowledge-citation-preview">
             <header className={styles.panelHeader}>
               <h2 id="knowledge-citation-preview">引用预览</h2>
@@ -1376,14 +1687,14 @@ export default function AgentPage({ shopName, ...props }: ShopReadProps & { shop
           </aside>
         ) : (
         <>
-        {(promotion || submission || refundPreview || refundSubmission || pricePreview || priceSubmission) && (
+        {(approvalResolution || promotion || submission || refundPreview || refundSubmission || pricePreview || priceSubmission) && (
           <section className={styles.progressCard} aria-labelledby="progress-heading">
             <header className={styles.panelHeader}>
               <h2 id="progress-heading">任务进度</h2>
               {answer?.task_id && <span className={styles.pill}>T-{answer.task_id}</span>}
             </header>
             <ol className={styles.progressSteps}>
-              {(refundPreview || refundSubmission
+              {(refundPreview || refundSubmission || approvalResolution?.resource_type === "refund"
                 ? [
                     "核验订单与可退余额",
                     "生成退款申请方案",
@@ -1391,7 +1702,7 @@ export default function AgentPage({ shopName, ...props }: ShopReadProps & { shop
                     "等待人工审批",
                     "复核余额并沙箱执行",
                   ]
-                : pricePreview || priceSubmission
+                : pricePreview || priceSubmission || approvalResolution?.resource_type === "price_change"
                   ? [
                       "读取当前售价与成本",
                       "生成商品调价方案",
@@ -1430,11 +1741,22 @@ export default function AgentPage({ shopName, ...props }: ShopReadProps & { shop
               <dt>统计对象</dt>
               <dd>
                 {shopName}
-                {(promotion || sales || submission || refundPreview || refundSubmission || pricePreview || priceSubmission)
-                  && ` · ${submission?.sku_code ?? promotion?.sku_code ?? priceSubmission?.sku_code ?? pricePreview?.sku_code ?? sales?.sku_code ?? refundSubmission?.order_no ?? refundPreview?.order_no}`}
+                {(approvalResolution || promotion || sales || submission || refundPreview || refundSubmission || pricePreview || priceSubmission)
+                  && ` · ${approvalResolution?.resource_no ?? submission?.sku_code ?? promotion?.sku_code ?? priceSubmission?.sku_code ?? pricePreview?.sku_code ?? sales?.sku_code ?? refundSubmission?.order_no ?? refundPreview?.order_no}`}
               </dd>
             </div>
-            {pricePreview || priceSubmission ? (
+            {approvalResolution ? (
+              <>
+                <div><dt>审批单号</dt><dd>{approvalResolution.approval_no}</dd></div>
+                <div>
+                  <dt>审批裁决</dt>
+                  <dd>
+                    {approvalResolution.decision === "approved" ? "通过" : "驳回"} · {approvalResolution.approver_name}
+                  </dd>
+                </div>
+                <div><dt>执行状态</dt><dd>{approvalResolution.execution_message}</dd></div>
+              </>
+            ) : pricePreview || priceSubmission ? (
               <>
                 {pricePreview && (
                   <>
@@ -1457,15 +1779,19 @@ export default function AgentPage({ shopName, ...props }: ShopReadProps & { shop
                 )}
                 <div><dt>查询工具</dt><dd>{answer?.tool_calls ? `退款校验工具 · 已调用 ${answer.tool_calls} 次` : "尚未完成查询"}</dd></div>
               </>
-            ) : orderResult ? (
-              <>
-                <div><dt>命中订单数</dt><dd>{orderResult.items.length} 笔</dd></div>
-                <div><dt>查询工具</dt><dd>{answer?.tool_calls ? `订单只读诊断工具 · 仅调用 ${answer.tool_calls} 次` : "尚未完成查询"}</dd></div>
-              </>
             ) : researchReport ? (
               <>
+                {researchReport.orchestration_mode === "supervisor" && researchReport.delegated_agents && (
+                  <div><dt>协同编排</dt><dd>{researchReport.delegated_agents.join(" + ")}</dd></div>
+                )}
                 <div><dt>分析窗口</dt><dd>{researchReport.data_window ?? "本店当前窗口"}</dd></div>
                 <div><dt>统计口径</dt><dd>{researchReport.methodology}</dd></div>
+                {orderResult && (
+                  <div><dt>售后订单</dt><dd>命中 {orderResult.items.length} 笔</dd></div>
+                )}
+                {knowledgeResult && (
+                  <div><dt>命中规则</dt><dd>{knowledgeResult.citations.length} 条条款引用</dd></div>
+                )}
                 <div>
                   <dt>多步只读工具</dt>
                   <dd>
@@ -1474,6 +1800,11 @@ export default function AgentPage({ shopName, ...props }: ShopReadProps & { shop
                       : `已调用 ${answer?.tool_calls ?? 0} 次`}
                   </dd>
                 </div>
+              </>
+            ) : orderResult ? (
+              <>
+                <div><dt>命中订单数</dt><dd>{orderResult.items.length} 笔</dd></div>
+                <div><dt>查询工具</dt><dd>{answer?.tool_calls ? `订单只读诊断工具 · 仅调用 ${answer.tool_calls} 次` : "尚未完成查询"}</dd></div>
               </>
             ) : (
               <>
@@ -1577,7 +1908,12 @@ export default function AgentPage({ shopName, ...props }: ShopReadProps & { shop
                         {statusText && <span className={styles.pill}>{statusText}</span>}
                       </div>
                       <div className={styles.sessionMeta}>
-                        <span>{item.message_count} 条消息</span>
+                        <span>
+                          {item.message_count} 条消息
+                          {item.memory_summary
+                            ? ` · 已压缩 ${item.memory_summary.summarized_message_count} 条`
+                            : ""}
+                        </span>
                         <span>更新于 {formatSessionTime(item.updated_at)}</span>
                       </div>
                     </button>
@@ -1613,6 +1949,140 @@ export default function AgentPage({ shopName, ...props }: ShopReadProps & { shop
             )
           })}
         </ul>
+      )}
+    </Drawer>
+
+    <Drawer
+      title={`LangGraph 执行轨迹${sessionId ? ` · 会话 #${sessionId}` : ""}`}
+      placement="right"
+      width={500}
+      open={traceOpen}
+      onClose={() => setTraceOpen(false)}
+      extra={
+        sessionId !== null && (
+          <Button
+            size="small"
+            icon={<ReloadOutlined />}
+            aria-label="刷新执行轨迹"
+            loading={traceLoading}
+            onClick={() => { void loadSessionCheckpoints(sessionId) }}
+          >
+            刷新
+          </Button>
+        )
+      }
+    >
+      {traceError && <Alert type="error" showIcon message={traceError} style={{ marginBottom: 12 }} />}
+      {traceLoading ? (
+        <div className={styles.drawerLoading}>
+          <Spin size="small" />
+          <span>正在读取 PostgreSQL Checkpoint 快照…</span>
+        </div>
+      ) : !checkpointData ? (
+        <Empty description="暂无执行轨迹快照" image={Empty.PRESENTED_IMAGE_SIMPLE} />
+      ) : (
+        <div className={styles.traceContainer}>
+          <section className={styles.traceSection} aria-labelledby="trace-hitl-heading">
+            <div className={styles.traceSectionHeader}>
+              <h3 id="trace-hitl-heading">人机协同审批断点（interrupt）</h3>
+              <span className={styles.pill}>{checkpointData.approval_workflows.length} 条工作流</span>
+            </div>
+            {checkpointData.approval_workflows.length === 0 ? (
+              <p className={styles.traceEmptyNote}>当前会话尚未触发人工审批挂起工作流。</p>
+            ) : (
+              <ul className={styles.traceList}>
+                {checkpointData.approval_workflows.map(wf => (
+                  <li key={wf.thread_id} className={styles.traceCard}>
+                    <div className={styles.traceCardTop}>
+                      <strong>{wf.approval_no} · {resourceTypeLabel(wf.resource_type)}</strong>
+                      <span
+                        className={
+                          wf.status === "resumed_approved"
+                            ? styles.pillApproved
+                            : wf.status === "resumed_rejected"
+                              ? styles.pillRejected
+                              : styles.pill
+                        }
+                      >
+                        {workflowStatusLabel(wf.status)}
+                      </span>
+                    </div>
+                    <div className={styles.traceMetaRow}>
+                      <span className={styles.monoCode}>{wf.thread_id}</span>
+                      <span>创建于 {formatSessionTime(wf.created_at)}</span>
+                    </div>
+                    {wf.resumed_at && (
+                      <div className={styles.traceMetaRow}>
+                        <span>恢复于 {formatSessionTime(wf.resumed_at)}</span>
+                        {wf.resume_payload && typeof wf.resume_payload.approver_name === "string" && (
+                          <span>审批人：{wf.resume_payload.approver_name}</span>
+                        )}
+                      </div>
+                    )}
+                    {wf.history.length > 0 && (
+                      <ol className={styles.snapshotMiniList}>
+                        {wf.history.map(stepItem => (
+                          <li key={stepItem.checkpoint_id} className={styles.snapshotMiniItem}>
+                            <span>
+                              Step {stepItem.step ?? "-"} · {stepItem.source ?? "loop"}
+                              {stepItem.interrupted ? " · 中断挂起" : ""}
+                              {stepItem.next_nodes.length > 0 ? ` → [${stepItem.next_nodes.join(", ")}]` : " → 完成"}
+                            </span>
+                            <small>{formatSessionTime(stepItem.created_at)}</small>
+                          </li>
+                        ))}
+                      </ol>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+
+          <section className={styles.traceSection} aria-labelledby="trace-main-heading">
+            <div className={styles.traceSectionHeader}>
+              <h3 id="trace-main-heading">主对话图状态快照（State History）</h3>
+              <span className={styles.pill}>{checkpointData.main_history.length} 个快照</span>
+            </div>
+            <p className={styles.traceThreadHint}>
+              线程：<span className={styles.monoCode}>{checkpointData.main_thread_id}</span>
+            </p>
+            {checkpointData.main_history.length === 0 ? (
+              <p className={styles.traceEmptyNote}>当前会话主图暂无持久化状态快照。</p>
+            ) : (
+              <ul className={styles.traceList}>
+                {checkpointData.main_history.map(item => (
+                  <li key={item.checkpoint_id} className={styles.traceCard}>
+                    <div className={styles.traceCardTop}>
+                      <strong>Step {item.step ?? "-"} · {item.source ?? "loop"}</strong>
+                      <span className={styles.traceTag}>
+                        {item.next_nodes.length > 0 ? `待执行: ${item.next_nodes.join(", ")}` : "已结束"}
+                      </span>
+                    </div>
+                    <div className={styles.traceMetaRow}>
+                      <span className={styles.monoCode}>{item.checkpoint_id.slice(0, 14)}…</span>
+                      <span>{formatSessionTime(item.created_at)}</span>
+                    </div>
+                    {item.writes_keys.length > 0 && (
+                      <div className={styles.tracePills} style={{ marginTop: 4 }}>
+                        {item.writes_keys.map(k => (
+                          <span key={k} className={styles.traceTag}>{k}</span>
+                        ))}
+                      </div>
+                    )}
+                    {Object.keys(item.state_preview).length > 0 && (
+                      <div className={styles.tracePreviewBox}>
+                        {Object.entries(item.state_preview).map(([k, v]) => (
+                          <span key={k}>{k}: {String(v)}</span>
+                        ))}
+                      </div>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+        </div>
       )}
     </Drawer>
   </main>

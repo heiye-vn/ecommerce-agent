@@ -31,15 +31,17 @@
 }
 
 .page h1 {
-  margin: 0 0 8px;
-  font-size: 40px;
-  line-height: 1.2;
-  font-weight: 550;
+  margin: 0 0 6px;
+  font-size: 28px;
+  font-weight: 500;
+  line-height: 1.28;
 }
 
 .summary {
-  margin: 0 0 20px;
+  max-width: 78ch;
+  margin: 0;
   color: #52525b;
+  font-size: 14px;
   line-height: 1.5;
   overflow-wrap: anywhere;
 }
@@ -54,8 +56,9 @@
   margin: 0 0 -1px;
   padding-bottom: 8px;
   border-bottom: 2px solid #000;
-  font-size: 15px;
+  font-size: 14px;
   line-height: 1.5;
+  font-weight: 550;
 }
 
 .panel, .metrics, .feedback {
@@ -65,22 +68,42 @@
   background: #fff;
 }
 
-.metrics, .info {
+.metrics {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  margin: 0 0 14px;
+}
+
+.info {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
-.metrics {
-  margin: 0 0 14px;
-}
-
 .metrics > div {
-  padding: 10px 18px;
+  padding: 12px 18px;
 }
 
 .metrics > div + div {
   border-inline-start: 1px solid #e4e4e7;
+}
+
+.metricsHighlight {
   background: #d4f9e0;
+}
+
+.headerRow {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 10px;
+}
+
+.headerActions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
 }
 
 .metrics dt, .info dt, .timezone, .footer, .dateFilter, .orderLabel span {
@@ -95,7 +118,7 @@
 }
 
 .metrics dd {
-  font-size: 25px;
+  font-size: 28px;
   line-height: 1.15;
 }
 
@@ -291,6 +314,7 @@
   font-size: 14px;
   font-weight: 500;
   cursor: pointer;
+  transition: border-color 150ms ease, background-color 150ms ease, color 150ms ease;
 }
 
 .viewTab:hover {
@@ -339,7 +363,7 @@
 .cardHeader h3 {
   margin: 0;
   font-size: 16px;
-  font-weight: 600;
+  font-weight: 550;
 }
 
 .compactFacts {
@@ -405,11 +429,12 @@
 }
 
 .pillWarn, .pillDanger {
-  display: inline-block;
-  padding: 2px 9px;
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 10px;
   border-radius: 9999px;
-  font-size: 13px;
-  line-height: 20px;
+  font-size: 12px;
+  font-weight: 550;
   white-space: nowrap;
 }
 
@@ -484,8 +509,8 @@
 
 .refundBand dd {
   margin: 6px 0 4px;
-  font-size: 26px;
-  font-weight: 600;
+  font-size: 28px;
+  font-weight: 550;
   font-variant-numeric: tabular-nums;
 }
 

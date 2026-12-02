@@ -9,14 +9,16 @@ import {
   LineChartOutlined,
   SafetyCertificateOutlined,
   ScheduleOutlined,
+  SearchOutlined,
   ShoppingCartOutlined,
   TagOutlined,
   TeamOutlined,
 } from "@ant-design/icons"
-import { useState, type ReactNode } from "react"
+import { useEffect, useState, type ReactNode } from "react"
 import { NavLink } from "react-router-dom"
 
-import type { ShopAccess } from "./auth"
+import type { ShopAccess, ShopReadProps } from "./auth"
+import GlobalSearchModal from "./components/GlobalSearchModal"
 import styles from "./App.module.css"
 
 const baseNavigationItems = [
@@ -36,9 +38,12 @@ type AppProps = {
   shopName: string
   shopTimezone?: string
   userName?: string
+  userRoleLabel?: string
   shops?: ShopAccess[]
   activeShopId?: number
   unreadCount?: number
+  pendingApprovalCount?: number
+  searchAuth?: ShopReadProps | null
   isOrgAdmin?: boolean
   sandboxMode?: boolean
   businessDate?: string | null
@@ -51,9 +56,12 @@ export default function App({
   shopName,
   shopTimezone = "Asia/Shanghai",
   userName,
+  userRoleLabel,
   shops,
   activeShopId,
   unreadCount = 0,
+  pendingApprovalCount = 0,
+  searchAuth = null,
   isOrgAdmin = false,
   sandboxMode = true,
   businessDate,
@@ -63,6 +71,18 @@ export default function App({
 }: AppProps) {
   const { message } = AntApp.useApp()
   const [signingOut, setSigningOut] = useState(false)
+  const [searchOpen, setSearchOpen] = useState(false)
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault()
+        setSearchOpen(prev => !prev)
+      }
+    }
+    window.addEventListener("keydown", handleKeyDown)
+    return () => window.removeEventListener("keydown", handleKeyDown)
+  }, [])
 
   const navigationItems =
     sandboxMode && isOrgAdmin
@@ -99,7 +119,23 @@ export default function App({
   return (
     <div className={styles.shell}>
       <header className={styles.banner} aria-label="CommerceAgent">
-        <h1 className={styles.brand}>CommerceAgent</h1>
+        <div className={styles.bannerLeft}>
+          <span className={styles.brandMark} aria-hidden="true">CA</span>
+          <h1 className={styles.brand}>CommerceAgent</h1>
+          <span className={styles.brandSub}>电商运营工作台</span>
+          <button
+            type="button"
+            className={styles.globalSearchBtn}
+            aria-label="全局快捷搜索"
+            onClick={() => setSearchOpen(true)}
+          >
+            <span className={styles.globalSearchLabel}>
+              <SearchOutlined aria-hidden="true" />
+              <span>搜索 SKU、订单、促销或任务</span>
+            </span>
+            <kbd className={styles.kbdBadge}>⌘K</kbd>
+          </button>
+        </div>
         <div className={styles.shopSwitcher}>
           <span>当前店铺</span>
           {canSwitchShop && shops && onSelectShop ? (
@@ -109,6 +145,12 @@ export default function App({
               value={activeShopId ?? shops[0]?.id}
               onChange={onSelectShop}
               virtual={false}
+              popupRender={menu => (
+                <>
+                  {menu}
+                  <div className={styles.shopSelectHint}>当前店铺的会话和方案不会转移</div>
+                </>
+              )}
               options={shops.map(shop => ({ value: shop.id, label: shop.name }))}
             />
           ) : (
@@ -124,7 +166,15 @@ export default function App({
             <BellOutlined aria-hidden="true" />
             {unreadCount > 0 && <span className={styles.unreadPill}>{unreadCount}</span>}
           </NavLink>
-          {userName && <span className={styles.userBadge}>{userName}</span>}
+          {userName && (
+            <span className={styles.userBadge}>
+              <span className={styles.userAvatar} aria-hidden="true">{userName.slice(0, 1)}</span>
+              <span className={styles.userMeta}>
+                <strong>{userName}</strong>
+                {userRoleLabel && <span>{userRoleLabel}</span>}
+              </span>
+            </span>
+          )}
           <Button onClick={handleLogout} loading={signingOut}>退出登录</Button>
         </div>
       </header>
@@ -144,6 +194,9 @@ export default function App({
                 >
                   {renderIcon(item.key)}
                   <span>{item.label}</span>
+                  {item.key === "approvals" && pendingApprovalCount > 0 && (
+                    <span className={styles.navCountBadge}>{pendingApprovalCount}</span>
+                  )}
                 </NavLink>
               </div>
             )
@@ -192,6 +245,13 @@ export default function App({
           </section>
         </main>}
       </div>
+      {searchOpen && (
+        <GlobalSearchModal
+          open={searchOpen}
+          onClose={() => setSearchOpen(false)}
+          searchAuth={searchAuth}
+        />
+      )}
     </div>
   )
 }

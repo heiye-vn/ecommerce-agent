@@ -1,6 +1,6 @@
 import { SearchOutlined } from "@ant-design/icons"
 import { useQueryClient } from "@tanstack/react-query"
-import { Alert, App as AntApp, Button, Form, Input, InputNumber, Modal, Select, Spin, Table } from "antd"
+import { Alert, App as AntApp, Button, Checkbox, Form, Input, InputNumber, Modal, Select, Spin, Table } from "antd"
 import type { TableColumnsType } from "antd"
 import { useState } from "react"
 import { Link, useParams } from "react-router-dom"
@@ -48,6 +48,14 @@ const exceptionLabels = new Map([
   ["buyer_cancelled", "买家取消"],
   ["inventory_review", "库存需复核"],
   ["logistics_sync", "物流状态待同步"],
+])
+const aftersalesLabels = new Map([
+  ["none", "无售后"],
+  ["refund_pending", "退款待审批"],
+  ["refund_processing", "退款处理中"],
+  ["partial_refunded", "部分退款"],
+  ["refunded", "已退款"],
+  ["refund_failed", "退款复核失败"],
 ])
 const refundStatusLabels: Record<RefundStatus, string> = {
   pending_approval: "待审批",
@@ -142,7 +150,7 @@ function Breadcrumb({ detail, label }: { detail?: boolean; label?: string }) {
 
 const orderColumns: TableColumnsType<OrderSummary> = [
   {
-    title: "订单编号 / 商品", width: "35%", dataIndex: "order_no", rowScope: "row",
+    title: "订单编号 / 商品", width: "24%", dataIndex: "order_no", rowScope: "row",
     render: (number: string, order) => (
       <div className={styles.orderLabel}>
         <strong title={number}>{number}</strong>
@@ -150,10 +158,24 @@ const orderColumns: TableColumnsType<OrderSummary> = [
       </div>
     ),
   },
-  { title: "支付时间", width: "23%", dataIndex: "paid_at", className: styles.number, render: paymentTime },
-  { title: "已付金额", width: "15%", dataIndex: "paid_amount", align: "right", className: styles.number, render: money },
-  { title: "订单状态", width: "15%", dataIndex: "status", render: (status: string) => <Status status={status} /> },
-  { title: "操作", width: "12%", align: "right", render: (_, order) => <Link className={styles.action} to={`/orders/${order.id}`}>查看详情</Link> },
+  { title: "支付时间", width: "16%", dataIndex: "paid_at", className: styles.number, render: paymentTime },
+  { title: "已付金额", width: "11%", dataIndex: "paid_amount", align: "right", className: styles.number, render: money },
+  {
+    title: "履约状态", width: "11%", dataIndex: "fulfillment_status",
+    render: (val: string | undefined) => <span className={styles.status}>{fulfillmentLabels.get(val ?? "pending_shipment") ?? "待发货"}</span>,
+  },
+  {
+    title: "售后状态", width: "12%", dataIndex: "aftersales_status",
+    render: (val: string | undefined) => {
+      const code = val ?? "none"
+      return <span className={code === "none" ? styles.status : styles.pillWarn}>{aftersalesLabels.get(code) ?? code}</span>
+    },
+  },
+  {
+    title: "异常说明", width: "15%", dataIndex: "exception_type",
+    render: (val: string | null | undefined) => val ? <span className={styles.pillWarn}>{exceptionLabels.get(val) ?? val}</span> : "—",
+  },
+  { title: "操作", width: "11%", align: "right", render: (_, order) => <Link className={styles.action} to={`/orders/${order.id}`}>查看详情</Link> },
 ]
 
 const exceptionColumns: TableColumnsType<OrderSummary> = [
@@ -213,14 +235,16 @@ const refundColumns: TableColumnsType<RefundSummary> = [
 function RefundsListTab(props: OrdersPageProps) {
   const [search, setSearch] = useState("")
   const [statusFilter, setStatusFilter] = useState("")
+  const [applyDate, setApplyDate] = useState("")
   const query = useRefundsQuery(props, true, statusFilter)
   const ready = query.isSuccess
   const rows = ready ? query.data : []
   const term = search.trim().toLowerCase()
   const filtered = rows.filter(row => (
-    row.refund_no.toLowerCase().includes(term)
-    || row.order_no.toLowerCase().includes(term)
-    || row.reason.toLowerCase().includes(term)
+    (row.refund_no.toLowerCase().includes(term)
+      || row.order_no.toLowerCase().includes(term)
+      || row.reason.toLowerCase().includes(term))
+    && (!applyDate || dateTime.format(new Date(row.created_at)).slice(0, 10) === applyDate)
   ))
 
   return (
@@ -248,6 +272,14 @@ function RefundsListTab(props: OrdersPageProps) {
               ...Object.entries(refundStatusLabels).map(([value, label]) => ({ value, label })),
             ]}
             onChange={setStatusFilter}
+          />
+          <Input
+            aria-label="申请日期"
+            type="date"
+            value={applyDate}
+            disabled={!ready}
+            onChange={event => setApplyDate(event.target.value)}
+            style={{ width: 154 }}
           />
           <span className={styles.timezone}>本地退款沙箱</span>
         </div>
@@ -281,9 +313,13 @@ function OrderList(props: OrdersPageProps) {
   const [tab, setTab] = useState<ListTab>("orders")
   const [search, setSearch] = useState("")
   const [status, setStatus] = useState("")
+  const [aftersalesFilter, setAftersalesFilter] = useState("")
+  const [onlyExceptions, setOnlyExceptions] = useState(false)
   const [paidDay, setPaidDay] = useState("")
   const [page, setPage] = useState(1)
   const [exceptionFilter, setExceptionFilter] = useState("")
+  const [exceptionSearch, setExceptionSearch] = useState("")
+  const [exceptionWindow, setExceptionWindow] = useState<string>("all")
   const [selectedExceptionId, setSelectedExceptionId] = useState<number | null>(null)
 
   const ready = query.isSuccess
@@ -291,20 +327,38 @@ function OrderList(props: OrdersPageProps) {
   const term = search.trim().toLowerCase()
   const results = orders.filter(order => (
     (order.order_no.toLowerCase().includes(term) || order.sku_codes.some(code => code.toLowerCase().includes(term)))
-    && (!status || order.status === status) && (!paidDay || paymentTime(order.paid_at).slice(0, 10) === paidDay)
+    && (!status || order.status === status)
+    && (!aftersalesFilter || (order.aftersales_status ?? "none") === aftersalesFilter)
+    && (!onlyExceptions || Boolean(order.exception_type))
+    && (!paidDay || paymentTime(order.paid_at).slice(0, 10) === paidDay)
   ))
   const lastPage = Math.max(1, Math.ceil(results.length / pageSize))
   const currentPage = Math.min(page, lastPage)
 
-  const exceptionOrders = orders.filter(order => (
-    Boolean(order.exception_type)
-    && (!exceptionFilter || order.exception_type === exceptionFilter)
-  ))
+  const excTerm = exceptionSearch.trim().toLowerCase()
+  const latestOrderMs = orders.reduce(
+    (maxMs, o) => Math.max(maxMs, Date.parse(o.paid_at ?? o.created_at) || 0),
+    0,
+  )
+  const exceptionOrders = orders.filter(order => {
+    if (!order.exception_type) return false
+    if (exceptionFilter && order.exception_type !== exceptionFilter) return false
+    if (excTerm && !order.order_no.toLowerCase().includes(excTerm) && !order.sku_codes.some(c => c.toLowerCase().includes(excTerm))) {
+      return false
+    }
+    if (exceptionWindow === "7d" && latestOrderMs > 0) {
+      const orderMs = Date.parse(order.paid_at ?? order.created_at) || 0
+      if (latestOrderMs - orderMs > 7 * 86_400_000) return false
+    }
+    return true
+  })
   const selectedException = exceptionOrders.find(order => order.id === selectedExceptionId) ?? exceptionOrders[0] ?? null
 
   function clearFilters() {
     setSearch("")
     setStatus("")
+    setAftersalesFilter("")
+    setOnlyExceptions(false)
     setPaidDay("")
     setPage(1)
   }
@@ -313,8 +367,16 @@ function OrderList(props: OrdersPageProps) {
 
   return <main className={styles.page}>
     <Breadcrumb />
-    <h1>订单售后</h1>
-    <p className={styles.summary}>查看当前店铺的订单、异常复核建议与退款审批执行记录。</p>
+    <div className={styles.headerRow}>
+      <div>
+        <h1>订单售后</h1>
+        <p className={styles.summary}>查看当前店铺的订单、异常复核建议与退款审批执行记录。</p>
+      </div>
+      <div className={styles.headerActions}>
+        <Button type="primary" onClick={() => setTab("exceptions")}>查看异常订单</Button>
+        <Button onClick={() => setTab("refunds")}>查看退款记录</Button>
+      </div>
+    </div>
 
     <div className={styles.viewTabs} role="tablist" aria-label="订单售后视图切换">
       <button
@@ -354,6 +416,16 @@ function OrderList(props: OrdersPageProps) {
         <div className={styles.splitGrid}>
           <div className={styles.panel}>
             <div className={styles.toolbar}>
+              <Input
+                className={styles.search}
+                type="search"
+                prefix={<SearchOutlined aria-hidden="true" />}
+                aria-label="搜索异常订单"
+                placeholder="搜索异常订单号或 SKU"
+                value={exceptionSearch}
+                disabled={!ready}
+                onChange={e => setExceptionSearch(e.target.value)}
+              />
               <Select
                 className={styles.filter}
                 aria-label="异常类型"
@@ -365,6 +437,18 @@ function OrderList(props: OrdersPageProps) {
                   ...[...exceptionLabels.entries()].map(([value, label]) => ({ value, label })),
                 ]}
                 onChange={setExceptionFilter}
+              />
+              <Select
+                className={styles.filter}
+                aria-label="异常时间范围"
+                value={exceptionWindow}
+                disabled={!ready}
+                virtual={false}
+                options={[
+                  { value: "all", label: "全部时间" },
+                  { value: "7d", label: "最近 7 天" },
+                ]}
+                onChange={setExceptionWindow}
               />
               {ready && <span className={styles.timezone}>{exceptionOrders.length} 笔待处理</span>}
             </div>
@@ -423,8 +507,10 @@ function OrderList(props: OrdersPageProps) {
       <section aria-labelledby="orders-heading">
         <div className={styles.sectionBar}><h2 id="orders-heading">订单列表</h2></div>
         {ready && <dl className={styles.metrics}>
-          <div><dt>订单总数</dt><dd>{orders.length} 单</dd></div>
           <div><dt>已支付订单</dt><dd>{orders.filter(order => order.paid_at !== null).length} 单</dd></div>
+          <div><dt>待履约</dt><dd>{orders.filter(order => (order.fulfillment_status ?? "pending_shipment") === "pending_shipment" && order.status === "paid").length} 单</dd></div>
+          <div className={styles.metricsHighlight}><dt>异常待处理</dt><dd>{orders.filter(order => Boolean(order.exception_type)).length} 单</dd></div>
+          <div><dt>退款处理中</dt><dd>{orders.filter(order => ["refund_pending", "refund_processing"].includes(order.aftersales_status ?? "none") || Number(order.in_flight_refund_amount ?? 0) > 0).length} 单</dd></div>
         </dl>}
         <div className={styles.panel}>
           <div className={styles.toolbar}>
@@ -434,10 +520,16 @@ function OrderList(props: OrdersPageProps) {
             <Select className={styles.filter} aria-label="订单状态" value={status} disabled={!ready} virtual={false}
               options={[{ value: "", label: "全部订单状态" }, ...[...new Set(orders.map(order => order.status))].map(value => ({ value, label: labels.get(value) ?? value }))]}
               onChange={value => { setStatus(value); setPage(1) }} />
+            <Select className={styles.filter} aria-label="售后状态" value={aftersalesFilter} disabled={!ready} virtual={false}
+              options={[{ value: "", label: "全部售后状态" }, ...[...aftersalesLabels.entries()].map(([value, label]) => ({ value, label }))]}
+              onChange={value => { setAftersalesFilter(value); setPage(1) }} />
             <label className={styles.dateFilter}>支付日期
               <Input type="date" aria-label="支付日期" value={paidDay} disabled={!ready}
                 onChange={event => { setPaidDay(event.target.value); setPage(1) }} />
             </label>
+            <Checkbox checked={onlyExceptions} disabled={!ready} onChange={e => { setOnlyExceptions(e.target.checked); setPage(1) }}>
+              仅看异常
+            </Checkbox>
             <span className={styles.timezone}>上海时间（UTC+8）</span>
           </div>
           <Table<OrderSummary> className={styles.table} rowKey="id" columns={orderColumns} tableLayout="fixed" pagination={false}
@@ -553,6 +645,22 @@ function OrderDetail({ orderId, shopRoles = ["operator"], ...props }: OrdersPage
               dataSource={order.items} locale={{ emptyText: "这笔订单暂无商品明细" }} />
           </div>
         </section>
+        {(order.events ?? []).length > 0 && (
+          <section className={styles.panel} aria-labelledby="order-events-heading">
+            <h2 id="order-events-heading" className={styles.panelTitle}>事件</h2>
+            <ol className={styles.timeline} style={{ padding: "14px 18px" }}>
+              {(order.events ?? []).map((ev, idx) => (
+                <li key={`${ev.title}-${idx}`} className={styles.timelineItem}>
+                  <div>
+                    <strong>{ev.title}</strong>
+                    <p>{ev.detail}</p>
+                  </div>
+                  <span className={styles.timelineTime}>{shortDateTime.format(new Date(ev.created_at))}</span>
+                </li>
+              ))}
+            </ol>
+          </section>
+        )}
       </div>
 
       <aside className={styles.sideStack}>

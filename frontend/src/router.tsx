@@ -4,8 +4,12 @@ import { useEffect, useRef, useState } from "react"
 import { BrowserRouter, Navigate, Outlet, Route, Routes, useLocation } from "react-router-dom"
 
 import App from "./App"
-import { createQueryClient, type NotificationListResponse } from "./api/queries"
-import { login, logout, refreshSession, type LoginValues, type Session, type ShopAccess } from "./auth"
+import {
+  createQueryClient,
+  type ApprovalSummary,
+  type NotificationListResponse,
+} from "./api/queries"
+import { login, logout, refreshSession, type LoginValues, type Session, type ShopAccess, type ShopReadProps } from "./auth"
 import AgentPage from "./pages/agent"
 import AnalyticsPage from "./pages/analytics"
 import ApprovalsPage from "./pages/approvals"
@@ -27,6 +31,7 @@ function WorkspaceLayout({
   isOrgAdmin,
   sandboxMode,
   businessDate,
+  searchAuth,
   onSelectShop,
   onLogout,
 }: {
@@ -36,15 +41,17 @@ function WorkspaceLayout({
   isOrgAdmin: boolean
   sandboxMode: boolean
   businessDate?: string | null
+  searchAuth: ShopReadProps
   onSelectShop: (shopId: number) => void
   onLogout: () => Promise<void>
 }) {
   const queryClient = useQueryClient()
-  const [unreadCount, setUnreadCount] = useState(0)
+  const [unreadCount, setUnreadCount] = useState(shop.unread_notifications ?? 0)
+  const [pendingApprovalCount, setPendingApprovalCount] = useState(shop.pending_approvals ?? 0)
 
   useEffect(() => {
     let active = true
-    const readCachedUnread = () => {
+    const syncBadges = () => {
       if (!active) return
       const allData = queryClient.getQueryData<NotificationListResponse>([
         "shop",
@@ -58,33 +65,51 @@ function WorkspaceLayout({
         "notifications",
         true,
       ])
-      setUnreadCount(allData?.unread_count ?? unreadOnlyData?.unread_count ?? 0)
+      setUnreadCount(
+        allData?.unread_count ?? unreadOnlyData?.unread_count ?? shop.unread_notifications ?? 0,
+      )
+      const pendingApprovals = queryClient.getQueryData<ApprovalSummary[]>([
+        "shop",
+        shop.id,
+        "approvals",
+        "pending_for_me",
+      ])
+      setPendingApprovalCount(pendingApprovals ? pendingApprovals.length : (shop.pending_approvals ?? 0))
     }
 
-    readCachedUnread()
+    syncBadges()
     const unsubscribe = queryClient.getQueryCache().subscribe((event) => {
       if (
         event.query.queryKey[0] === "shop" &&
         event.query.queryKey[1] === shop.id &&
-        event.query.queryKey[2] === "notifications"
+        (event.query.queryKey[2] === "notifications" || event.query.queryKey[2] === "approvals")
       ) {
-        queueMicrotask(readCachedUnread)
+        queueMicrotask(syncBadges)
       }
     })
     return () => {
       active = false
       unsubscribe()
     }
-  }, [queryClient, shop.id])
+  }, [queryClient, shop.id, shop.unread_notifications, shop.pending_approvals])
+
+  const userRoleLabel = isOrgAdmin
+    ? "组织管理员"
+    : shop.roles.includes("approver")
+      ? "店铺审批员"
+      : "店铺运营"
 
   return (
     <App
       shopName={shop.name}
       shopTimezone={shop.timezone}
       userName={userName}
+      userRoleLabel={userRoleLabel}
       shops={shops}
       activeShopId={shop.id}
       unreadCount={unreadCount}
+      pendingApprovalCount={pendingApprovalCount}
+      searchAuth={searchAuth}
       isOrgAdmin={isOrgAdmin}
       sandboxMode={sandboxMode}
       businessDate={businessDate}
@@ -162,6 +187,7 @@ function AuthRoutes() {
               isOrgAdmin={isOrgAdmin}
               sandboxMode={sandboxMode}
               businessDate={businessDate}
+              searchAuth={shopRead}
               onSelectShop={setActiveShopId}
               onLogout={handleLogout}
             />
@@ -171,7 +197,7 @@ function AuthRoutes() {
         <Route
           path="/"
           element={shop && shopRead
-            ? <AgentPage shopName={shop.name} {...shopRead} />
+            ? <AgentPage shopName={shop.name} shops={shops} onSelectShop={setActiveShopId} {...shopRead} />
             : null}
         />
         <Route
@@ -187,6 +213,18 @@ function AuthRoutes() {
             : null}
         />
         <Route
+          path="/catalog/:skuId"
+          element={shop && shopRead
+            ? <CatalogPage key={shop.id} shopRoles={shop.roles} userId={session?.user.id ?? 0} {...shopRead} />
+            : null}
+        />
+        <Route
+          path="/catalog/:skuId/edit"
+          element={shop && shopRead
+            ? <CatalogPage key={shop.id} shopRoles={shop.roles} userId={session?.user.id ?? 0} {...shopRead} />
+            : null}
+        />
+        <Route
           path="/analytics"
           element={shop && shopRead
             ? <AnalyticsPage shopName={shop.name} {...shopRead} />
@@ -194,6 +232,12 @@ function AuthRoutes() {
         />
         <Route
           path="/promotions"
+          element={shop && shopRead
+            ? <PromotionsPage shopName={shop.name} shopRoles={shop.roles} userId={session?.user.id ?? 0} {...shopRead} />
+            : null}
+        />
+        <Route
+          path="/promotions/new"
           element={shop && shopRead
             ? <PromotionsPage shopName={shop.name} shopRoles={shop.roles} userId={session?.user.id ?? 0} {...shopRead} />
             : null}
@@ -266,6 +310,12 @@ function AuthRoutes() {
         />
         <Route
           path="/audit"
+          element={shop && shopRead
+            ? <AuditPage shopName={shop.name} {...shopRead} />
+            : null}
+        />
+        <Route
+          path="/audit/calls/:callId"
           element={shop && shopRead
             ? <AuditPage shopName={shop.name} {...shopRead} />
             : null}

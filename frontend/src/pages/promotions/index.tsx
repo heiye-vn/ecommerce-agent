@@ -1,20 +1,24 @@
 import { PlusOutlined, SearchOutlined } from "@ant-design/icons"
 import { useQueryClient } from "@tanstack/react-query"
-import { Alert, App as AntApp, Button, Input, Modal, Select, Spin, Table } from "antd"
+import { Alert, App as AntApp, Button, Input, Select, Spin, Table } from "antd"
 import type { TableColumnsType } from "antd"
-import { useMemo, useState, type FormEvent } from "react"
-import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom"
+import { useEffect, useMemo, useState, type FormEvent } from "react"
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom"
 import type * as echarts from "echarts"
 
 import { ApiError } from "../../api/client"
 import {
   cancelPromotionRequest,
+  previewPromotionCheckRequest,
   revisePromotionRequest,
+  savePromotionDraftRequest,
+  submitPromotionDraftRequest,
   submitPromotionRequest,
   useCatalogQuery,
   usePromotionDetailQuery,
   usePromotionReviewQuery,
   usePromotionsQuery,
+  type PromotionPreviewCheckResponse,
   type PromotionStatus,
   type PromotionSummary,
 } from "../../api/queries"
@@ -31,6 +35,7 @@ type PageProps = ShopReadProps & {
 const pageSize = 6
 
 const statusLabels: Record<PromotionStatus, string> = {
+  draft: "草案",
   pending_approval: "待审批",
   approved: "已批准",
   scheduled: "已排期",
@@ -42,6 +47,7 @@ const statusLabels: Record<PromotionStatus, string> = {
 }
 
 const auditActionLabels: Record<string, string> = {
+  "promotion.draft_saved": "保存促销草案",
   "promotion.submitted": "已提交审批",
   "promotion.cancelled": "已撤回申请",
   "promotion.revised": "提交修订版本",
@@ -267,13 +273,14 @@ function PromotionReviewTab({
 
   const chartOption = useMemo<echarts.EChartsCoreOption>(() => {
     if (!review) return {}
+    const dailyPoints = review.daily_comparison ?? []
     return {
       grid: { left: 42, right: 16, top: 20, bottom: 28 },
       tooltip: { trigger: "axis" },
       legend: { bottom: 0, left: 0, textStyle: { color: "#52525b", fontSize: 12 } },
       xAxis: {
         type: "category",
-        data: review.daily_comparison.map(pt => pt.day_label),
+        data: dailyPoints.map(pt => pt.day_label),
         axisLine: { lineStyle: { color: "#e4e4e7" } },
       },
       yAxis: {
@@ -287,7 +294,7 @@ function PromotionReviewTab({
           smooth: false,
           symbol: "circle",
           symbolSize: 7,
-          data: review.daily_comparison.map(pt => pt.promo_units),
+          data: dailyPoints.map(pt => pt.promo_units),
           lineStyle: { color: "#166534", width: 2.5 },
           itemStyle: { color: "#166534" },
           areaStyle: { color: "rgba(193, 251, 212, 0.4)" },
@@ -297,7 +304,7 @@ function PromotionReviewTab({
           type: "line",
           smooth: false,
           symbol: "none",
-          data: review.daily_comparison.map(pt => pt.baseline_units),
+          data: dailyPoints.map(pt => pt.baseline_units),
           lineStyle: { color: "#86efac", width: 2, type: "dashed" },
           itemStyle: { color: "#86efac" },
         },
@@ -399,28 +406,19 @@ function PromotionReviewTab({
 }
 
 function PromotionList(props: PageProps) {
-  const { message } = AntApp.useApp()
   const navigate = useNavigate()
   const [searchParams] = useSearchParams()
   const tabParam = searchParams.get("tab")
   const initialTab = tabParam === "calendar" ? "calendar" : tabParam === "review" ? "review" : "list"
   const [activeTab, setActiveTab] = useState<"list" | "calendar" | "review">(initialTab)
   const [reviewPromoId, setReviewPromoId] = useState<number | null>(null)
-  const queryClient = useQueryClient()
   const query = usePromotionsQuery(props)
-  const catalogQuery = useCatalogQuery(props)
+  useCatalogQuery(props)
 
   const [search, setSearch] = useState("")
   const [statusFilter, setStatusFilter] = useState("")
+  const [dateFilter, setDateFilter] = useState("")
   const [page, setPage] = useState(1)
-  const [modalOpen, setModalOpen] = useState(false)
-  const [submitting, setSubmitting] = useState(false)
-  const [formError, setFormError] = useState<string | null>(null)
-  const [draftName, setDraftName] = useState("")
-  const [draftSku, setDraftSku] = useState("SKU-001")
-  const [draftDiscount, setDraftDiscount] = useState("8")
-  const [draftStartDate, setDraftStartDate] = useState("2026-11-22")
-  const [draftDuration, setDraftDuration] = useState("3")
 
   const canOperate = props.shopRoles.includes("operator") || props.shopRoles.includes("admin")
   const ready = query.isSuccess
@@ -431,6 +429,7 @@ function PromotionList(props: PageProps) {
       || row.promotion_no.toLowerCase().includes(term)
       || row.sku_code.toLowerCase().includes(term))
     && (!statusFilter || row.status === statusFilter)
+    && (!dateFilter || (row.starts_at.slice(0, 10) <= dateFilter && dateFilter < row.ends_at.slice(0, 10)))
   ))
   const lastPage = Math.max(1, Math.ceil(filtered.length / pageSize))
   const currentPage = Math.min(page, lastPage)
@@ -465,35 +464,6 @@ function PromotionList(props: PageProps) {
     },
   ]
 
-  async function handleCreateSubmit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault()
-    setFormError(null)
-    setSubmitting(true)
-    try {
-      const idempotencyKey = `ui-promo-${props.shopId}-${draftSku.trim().toUpperCase()}-${draftDiscount.trim()}-${draftStartDate}-${draftDuration}-${Date.now()}`
-      const created = await submitPromotionRequest(
-        props,
-        {
-          ...(draftName.trim() && { name: draftName.trim() }),
-          sku_code: draftSku.trim().toUpperCase(),
-          discount: draftDiscount.trim(),
-          start_date: draftStartDate,
-          duration_days: Number(draftDuration),
-        },
-        idempotencyKey,
-      )
-      await queryClient.invalidateQueries({ queryKey: ["shop", props.shopId, "promotions"] })
-      await queryClient.invalidateQueries({ queryKey: ["shop", props.shopId, "approvals"] })
-      setModalOpen(false)
-      message?.success?.(`已提交人工审批（审批单 ${created.approval_no}）`)
-      navigate(`/promotions/${created.promotion_id}`)
-    } catch (error) {
-      setFormError(error instanceof ApiError ? error.message : "提交促销草案失败，请检查参数后重试。")
-    } finally {
-      setSubmitting(false)
-    }
-  }
-
   return (
     <main className={styles.page}>
       <nav className={styles.breadcrumb} aria-label="面包屑">
@@ -505,7 +475,7 @@ function PromotionList(props: PageProps) {
           <p className={styles.summary}>{props.shopName} · 查找和管理当前店铺促销活动与审批版本。</p>
         </div>
         {canOperate && (
-          <Button type="primary" icon={<PlusOutlined />} onClick={() => { setFormError(null); setModalOpen(true) }}>
+          <Button type="primary" icon={<PlusOutlined />} onClick={() => navigate("/promotions/new")}>
             新建促销草案
           </Button>
         )}
@@ -582,6 +552,14 @@ function PromotionList(props: PageProps) {
               ]}
               onChange={value => { setStatusFilter(value); setPage(1) }}
             />
+            <Input
+              aria-label="活动时段"
+              type="date"
+              value={dateFilter}
+              disabled={!ready}
+              onChange={event => { setDateFilter(event.target.value); setPage(1) }}
+              style={{ width: 158 }}
+            />
             {ready && <span className={styles.countText}>{rows.length} 个活动</span>}
           </div>
 
@@ -614,51 +592,6 @@ function PromotionList(props: PageProps) {
         </div>
       </section>
       )}
-
-      <Modal
-        title="新建促销草案并提交审批"
-        open={modalOpen}
-        onCancel={() => setModalOpen(false)}
-        footer={null}
-        destroyOnHidden
-      >
-        <form onSubmit={handleCreateSubmit} className={styles.reviseForm}>
-          {formError && <div className={styles.fullSpan}><Alert type="error" showIcon message={formError} /></div>}
-          <label className={`${styles.fieldLabel} ${styles.fullSpan}`}>
-            活动名称（可选，留空自动生成）
-            <Input value={draftName} onChange={e => setDraftName(e.target.value)} placeholder="例如：冬季暖饮专场" maxLength={160} />
-          </label>
-          <label className={styles.fieldLabel}>
-            适用 SKU
-            <Select
-              aria-label="适用 SKU"
-              value={draftSku}
-              onChange={setDraftSku}
-              virtual={false}
-              options={(catalogQuery.data ?? [{ sku_code: "SKU-001", product_name: "轻食谷物礼盒" }]).map(item => ({
-                value: item.sku_code,
-                label: `${item.sku_code} · ${item.product_name}`,
-              }))}
-            />
-          </label>
-          <label className={styles.fieldLabel}>
-            折扣（折，0–10 之间）
-            <Input value={draftDiscount} onChange={e => setDraftDiscount(e.target.value)} placeholder="8" />
-          </label>
-          <label className={styles.fieldLabel}>
-            开始日期（店铺 00:00 生效）
-            <Input type="date" value={draftStartDate} onChange={e => setDraftStartDate(e.target.value)} />
-          </label>
-          <label className={styles.fieldLabel}>
-            持续天数（整数天）
-            <Input type="number" min={1} max={365} value={draftDuration} onChange={e => setDraftDuration(e.target.value)} />
-          </label>
-          <div className={`${styles.actionRow} ${styles.fullSpan}`}>
-            <Button type="primary" htmlType="submit" loading={submitting}>提交人工审批</Button>
-            <Button onClick={() => setModalOpen(false)}>取消</Button>
-          </div>
-        </form>
-      </Modal>
     </main>
   )
 }
@@ -671,6 +604,7 @@ function PromotionDetailView({ promotionId, ...props }: PageProps & { promotionI
   const detail = query.isSuccess ? query.data : undefined
 
   const [cancelling, setCancelling] = useState(false)
+  const [submittingDraft, setSubmittingDraft] = useState(false)
   const [revising, setRevising] = useState(false)
   const [showRevise, setShowRevise] = useState(false)
   const [reviseDiscount, setReviseDiscount] = useState("")
@@ -680,12 +614,32 @@ function PromotionDetailView({ promotionId, ...props }: PageProps & { promotionI
   const [actionError, setActionError] = useState<string | null>(null)
 
   const canOperate = props.shopRoles.includes("operator") || props.shopRoles.includes("admin")
+  const canSubmitDraft = Boolean(detail && detail.status === "draft" && canOperate)
   const canCancel = Boolean(
-    detail && detail.status === "pending_approval" && (detail.created_by === props.userId || props.shopRoles.includes("admin")),
+    detail
+    && (detail.status === "pending_approval" || detail.status === "draft")
+    && (detail.created_by === props.userId || props.shopRoles.includes("admin")),
   )
   const canRevise = Boolean(
     detail && canOperate && ["rejected", "cancelled", "failed"].includes(detail.status),
   )
+
+  async function handleSubmitDraft() {
+    if (!detail) return
+    setActionError(null)
+    setSubmittingDraft(true)
+    try {
+      const idempotencyKey = `ui-submit-draft-${detail.id}-${Date.now()}`
+      const res = await submitPromotionDraftRequest(props, detail.id, undefined, idempotencyKey)
+      await queryClient.invalidateQueries({ queryKey: ["shop", props.shopId, "promotions"] })
+      await queryClient.invalidateQueries({ queryKey: ["shop", props.shopId, "approvals"] })
+      message?.success?.(`已将草案提交审批（审批单 ${res.approval_no}）`)
+    } catch (error) {
+      setActionError(error instanceof ApiError ? error.message : "提交草案审批失败，请检查业务条件。")
+    } finally {
+      setSubmittingDraft(false)
+    }
+  }
 
   function openReviseForm() {
     if (!detail) return
@@ -856,8 +810,15 @@ function PromotionDetailView({ promotionId, ...props }: PageProps & { promotionI
                 </div>
                 {actionError && <Alert type="error" showIcon message={actionError} style={{ marginBottom: 12 }} />}
                 <div className={styles.actionRow}>
+                  {canSubmitDraft && (
+                    <Button type="primary" onClick={() => { void handleSubmitDraft() }} loading={submittingDraft}>
+                      提交审批
+                    </Button>
+                  )}
                   {canCancel && (
-                    <Button onClick={handleCancel} loading={cancelling}>撤回申请</Button>
+                    <Button onClick={handleCancel} loading={cancelling}>
+                      {detail.status === "draft" ? "作废草案" : "撤回申请"}
+                    </Button>
                   )}
                   {canRevise && !showRevise && (
                     <Button type="primary" onClick={openReviseForm}>
@@ -926,8 +887,260 @@ function PromotionDetailView({ promotionId, ...props }: PageProps & { promotionI
   )
 }
 
+function PromotionNewDraftView(props: PageProps) {
+  const { message } = AntApp.useApp()
+  const navigate = useNavigate()
+  const queryClient = useQueryClient()
+  const catalogQuery = useCatalogQuery(props)
+
+  const [draftName, setDraftName] = useState("冬季暖饮专场")
+  const [draftSku, setDraftSku] = useState("SKU-001")
+  const [draftDiscount, setDraftDiscount] = useState("8.0")
+  const [draftStartDate, setDraftStartDate] = useState("2026-11-22")
+  const [draftDuration, setDraftDuration] = useState("3")
+  const [busyMode, setBusyMode] = useState<"submit" | "draft" | null>(null)
+  const [formError, setFormError] = useState<string | null>(null)
+
+  const [preview, setPreview] = useState<PromotionPreviewCheckResponse | null>(null)
+  const [checking, setChecking] = useState(false)
+
+  useEffect(() => {
+    const discountNum = Number(draftDiscount)
+    const durationNum = Number(draftDuration)
+    if (
+      !draftSku.trim()
+      || !draftStartDate
+      || !Number.isFinite(discountNum)
+      || discountNum <= 0
+      || discountNum >= 10
+      || !Number.isInteger(durationNum)
+      || durationNum < 1
+      || durationNum > 365
+    ) {
+      return
+    }
+    let active = true
+    const timer = window.setTimeout(() => {
+      setChecking(true)
+      void previewPromotionCheckRequest(props, {
+        sku_code: draftSku.trim().toUpperCase(),
+        discount: draftDiscount.trim(),
+        start_date: draftStartDate,
+        duration_days: durationNum,
+      })
+        .then(res => {
+          if (active) setPreview(res)
+        })
+        .catch(() => {
+          if (active) setPreview(null)
+        })
+        .finally(() => {
+          if (active) setChecking(false)
+        })
+    }, 180)
+    return () => {
+      active = false
+      window.clearTimeout(timer)
+    }
+  }, [props, draftSku, draftDiscount, draftStartDate, draftDuration])
+
+  async function handleAction(mode: "submit" | "draft") {
+    setFormError(null)
+    setBusyMode(mode)
+    const payload = {
+      ...(draftName.trim() ? { name: draftName.trim() } : {}),
+      sku_code: draftSku.trim().toUpperCase(),
+      discount: draftDiscount.trim(),
+      start_date: draftStartDate,
+      duration_days: Number(draftDuration),
+    }
+    try {
+      if (mode === "draft") {
+        const saved = await savePromotionDraftRequest(props, payload)
+        await queryClient.invalidateQueries({ queryKey: ["shop", props.shopId, "promotions"] })
+        message?.success?.(`已保存促销草案 ${saved.promotion_no}`)
+        navigate(`/promotions/${saved.id}`)
+      } else {
+        const idemKey = `ui-new-promo-${props.shopId}-${payload.sku_code}-${payload.discount}-${payload.start_date}-${payload.duration_days}-${Date.now()}`
+        const created = await submitPromotionRequest(props, payload, idemKey)
+        await queryClient.invalidateQueries({ queryKey: ["shop", props.shopId, "promotions"] })
+        await queryClient.invalidateQueries({ queryKey: ["shop", props.shopId, "approvals"] })
+        message?.success?.(`已提交人工审批（审批单 ${created.approval_no}）`)
+        navigate(`/promotions/${created.promotion_id}`)
+      }
+    } catch (error) {
+      setFormError(error instanceof ApiError ? error.message : "操作失败，请检查参数后重试。")
+    } finally {
+      setBusyMode(null)
+    }
+  }
+
+  return (
+    <main className={styles.page}>
+      <nav className={styles.breadcrumb} aria-label="面包屑">
+        <Link to="/">运营工作台</Link><span aria-hidden="true">/</span>
+        <Link to="/promotions">促销管理</Link><span aria-hidden="true">/</span>
+        <strong aria-current="page">新建促销草案</strong>
+      </nav>
+      <div className={styles.headerBar}>
+        <div>
+          <h1>新建促销草案</h1>
+          <p className={styles.summary}>{props.shopName} · 手动配置活动，支持保存草案或直接提交人工审批。</p>
+        </div>
+        <Link className={styles.backLink} to="/promotions">返回活动列表</Link>
+      </div>
+
+      <div className={styles.detailGrid}>
+        <section className={styles.card} aria-labelledby="new-promo-form-heading">
+          <div className={styles.cardHeader}>
+            <h2 id="new-promo-form-heading">活动设置</h2>
+            <span className={styles.pill}>草案</span>
+          </div>
+          {formError && <Alert type="error" showIcon message={formError} style={{ marginBottom: 14 }} />}
+          <div className={styles.reviseForm}>
+            <label className={`${styles.fieldLabel} ${styles.fullSpan}`}>
+              活动名称
+              <Input
+                aria-label="活动名称"
+                value={draftName}
+                onChange={e => setDraftName(e.target.value)}
+                placeholder="例如：冬季暖饮专场"
+                maxLength={160}
+              />
+            </label>
+            <label className={`${styles.fieldLabel} ${styles.fullSpan}`}>
+              适用 SKU
+              <Select
+                aria-label="适用 SKU"
+                value={draftSku}
+                onChange={setDraftSku}
+                virtual={false}
+                options={(catalogQuery.data ?? [{ sku_code: "SKU-001", product_name: "不锈钢保温杯" }]).map(item => ({
+                  value: item.sku_code,
+                  label: `${item.sku_code} · ${item.product_name}`,
+                }))}
+              />
+            </label>
+            <label className={`${styles.fieldLabel} ${styles.fullSpan}`}>
+              折扣（折）
+              <Input
+                aria-label="折扣"
+                value={draftDiscount}
+                onChange={e => setDraftDiscount(e.target.value)}
+                placeholder="8.0"
+              />
+            </label>
+            <label className={styles.fieldLabel}>
+              开始日期（含）
+              <Input
+                aria-label="开始日期"
+                type="date"
+                value={draftStartDate}
+                onChange={e => setDraftStartDate(e.target.value)}
+              />
+            </label>
+            <label className={styles.fieldLabel}>
+              持续天数（不含结束日）
+              <Input
+                aria-label="持续天数"
+                type="number"
+                min={1}
+                max={365}
+                value={draftDuration}
+                onChange={e => setDraftDuration(e.target.value)}
+              />
+            </label>
+            <div className={`${styles.actionRow} ${styles.fullSpan}`}>
+              <Button
+                type="primary"
+                loading={busyMode === "submit"}
+                disabled={busyMode !== null}
+                onClick={() => { void handleAction("submit") }}
+              >
+                提交审批
+              </Button>
+              <Button
+                loading={busyMode === "draft"}
+                disabled={busyMode !== null}
+                onClick={() => { void handleAction("draft") }}
+              >
+                保存草案
+              </Button>
+            </div>
+          </div>
+        </section>
+
+        <aside className={styles.card} aria-labelledby="new-promo-check-heading">
+          <div className={styles.cardHeader}>
+            <h2 id="new-promo-check-heading">规则校验</h2>
+            {checking ? (
+              <span className={styles.pill}>校验中…</span>
+            ) : preview ? (
+              <span className={`${styles.pill} ${preview.eligible ? styles.pillScheduled : styles.pillFailed}`}>
+                {preview.eligible ? "校验通过" : "存在拦截项"}
+              </span>
+            ) : (
+              <span className={styles.pill}>待输入</span>
+            )}
+          </div>
+          {preview ? (
+            <>
+              <dl className={styles.ruleGrid} style={{ gridTemplateColumns: "1fr", gap: 10 }}>
+                <div><dt>当前售价</dt><dd>¥{preview.current_price}</dd></div>
+                <div><dt>后端核算活动价</dt><dd>¥{preview.promotion_price}</dd></div>
+                <div>
+                  <dt>当前可售库存</dt>
+                  <dd>{preview.available_qty !== null ? `${preview.available_qty} 件` : "未记录"}</dd>
+                </div>
+                <div><dt>首版固定库存门槛</dt><dd>可售 ≥ {preview.minimum_qty} 件</dd></div>
+                <div>
+                  <dt>时段冲突</dt>
+                  <dd>
+                    同店同 SKU：{preview.conflict_count} 个
+                    {preview.conflict_promotion_nos.length > 0 ? `（${preview.conflict_promotion_nos.join("、")}）` : ""}
+                  </dd>
+                </div>
+                <div><dt>店铺时区</dt><dd>{preview.timezone}</dd></div>
+              </dl>
+              {preview.block_reasons.length > 0 && (
+                <Alert
+                  type="error"
+                  showIcon
+                  style={{ marginTop: 12 }}
+                  message="阻断原因"
+                  description={preview.block_reasons.join("；")}
+                />
+              )}
+              {preview.risk_warnings.length > 0 && (
+                <Alert
+                  type="warning"
+                  showIcon
+                  style={{ marginTop: 12 }}
+                  message="毛利预警"
+                  description={preview.risk_warnings.join("；")}
+                />
+              )}
+              {preview.eligible && (
+                <div className={styles.infoBanner} style={{ marginTop: 12 }}>
+                  ✓ 审批通过后重新核验，复核通过才会排期。
+                </div>
+              )}
+            </>
+          ) : (
+            <p className={styles.summary}>输入合法的 SKU、折扣（0–10）与开始日期后将实时核算规则校验。</p>
+          )}
+        </aside>
+      </div>
+    </main>
+  )
+}
+
 export default function PromotionsPage(props: PageProps) {
   const { promotionId } = useParams()
+  const location = useLocation()
+  if (location.pathname === "/promotions/new") {
+    return <PromotionNewDraftView key={`${props.shopId}/new`} {...props} />
+  }
   return promotionId === undefined
     ? <PromotionList key={props.shopId} {...props} />
     : <PromotionDetailView key={`${props.shopId}/${promotionId}`} promotionId={promotionId} {...props} />

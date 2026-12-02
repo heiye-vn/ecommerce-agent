@@ -4,13 +4,74 @@ import type { ApiAuthProps, ShopReadProps } from "../auth"
 import { fetchApiJson, fetchShopJson } from "./client"
 
 export type CatalogSku = {
+  sku_id?: number
+  product_id?: number
+  spu_code?: string
   sku_code: string
   product_name: string
   category: string
+  spec?: string | null
   status: string
+  cost?: string
   current_price: string
   available_qty: number | null
   reserved_qty: number | null
+}
+
+export type SkuPromotionBrief = {
+  id: number
+  promotion_no: string
+  name: string
+  version: number
+  status: string
+  promotion_price: string
+  starts_at: string
+  ends_at: string
+}
+
+export type CatalogCheckItem = {
+  title: string
+  detail: string
+  ok: boolean
+}
+
+export type CatalogSkuDetail = CatalogSku & {
+  sku_id: number
+  product_id: number
+  spu_code: string
+  cost: string
+  shop_id: number
+  shop_name: string
+  timezone: string
+  sales_7d_units: number
+  sales_start_date: string | null
+  sales_end_date: string | null
+  last_price_changed_at: string | null
+  last_inventory_synced_at: string | null
+  checks: CatalogCheckItem[]
+  promotions: SkuPromotionBrief[]
+}
+
+export type CatalogSkuUpdateRequest = {
+  product_name: string
+  category: string
+  spec?: string | null
+  status: "active" | "inactive"
+}
+
+export type WorkspaceSearchItem = {
+  kind: "sku" | "order" | "promotion" | "approval" | "job"
+  id: number
+  code: string
+  title: string
+  subtitle: string
+  status: string
+  path: string
+}
+
+export type WorkspaceSearchResponse = {
+  query: string
+  items: WorkspaceSearchItem[]
 }
 
 export type OrderRefundBrief = {
@@ -23,11 +84,19 @@ export type OrderRefundBrief = {
   created_at: string
 }
 
+export type OrderEventItem = {
+  title: string
+  detail: string
+  status: "done" | "active" | "warning"
+  created_at: string
+}
+
 export type OrderSummary = {
   id: number
   order_no: string
   status: string
   fulfillment_status?: string
+  aftersales_status?: string
   exception_type?: string | null
   exception_note?: string | null
   paid_amount: string
@@ -54,6 +123,7 @@ export type OrderDetail = OrderSummary & {
   can_refund?: boolean
   refund_block_reason?: string | null
   refunds?: OrderRefundBrief[]
+  events?: OrderEventItem[]
 }
 
 export type RefundStatus =
@@ -167,6 +237,7 @@ export type InventoryMovementMutationResponse = {
 }
 
 export type PromotionStatus =
+  | "draft"
   | "pending_approval"
   | "approved"
   | "scheduled"
@@ -175,6 +246,32 @@ export type PromotionStatus =
   | "rejected"
   | "cancelled"
   | "failed"
+
+export type PromotionPreviewCheckRequest = {
+  sku_code: string
+  discount: string
+  start_date: string
+  duration_days: number
+  exclude_promotion_id?: number
+}
+
+export type PromotionPreviewCheckResponse = {
+  sku_code: string
+  product_name: string
+  sku_status: string
+  current_price: string
+  cost_price: string
+  promotion_price: string
+  available_qty: number | null
+  minimum_qty: number
+  conflict_count: number
+  conflict_promotion_nos: string[]
+  timezone: string
+  eligible: boolean
+  below_cost: boolean
+  block_reasons: string[]
+  risk_warnings: string[]
+}
 
 export type AuditLogEntry = {
   id: number
@@ -320,11 +417,18 @@ export type JobType =
   | "price_change_execute"
 export type JobTab = "all" | "needs_attention" | "completed"
 
+export type JobStateDiffItem = {
+  label: string
+  snapshot_value: string
+  actual_value: string
+}
+
 export type JobSummary = {
   id: number
   job_no: string
   job_type: JobType
   status: JobStatus
+  current_stage?: string
   resource_type: string
   resource_id: number
   resource_no: string
@@ -342,12 +446,16 @@ export type JobSummary = {
 
 export type JobDetail = JobSummary & {
   idempotency_key: string
+  trace_id?: string | null
   payload: Record<string, unknown>
   result_json: Record<string, unknown> | null
   resource_status: string | null
   can_retry: boolean
   retry_hint: string | null
   audit_logs: AuditLogEntry[]
+  tool_calls?: AgentToolCallTraceItem[]
+  state_diff?: JobStateDiffItem[]
+  manual_notes?: AuditLogEntry[]
 }
 
 export type JobRetryResponse = {
@@ -355,7 +463,7 @@ export type JobRetryResponse = {
   message: string
 }
 
-export type NotificationCategory = "approval" | "promotion" | "job" | "refund" | "price_change"
+export type NotificationCategory = "approval" | "promotion" | "job" | "refund" | "price_change" | "inventory"
 
 export type PriceChangeStatus =
   | "pending_approval"
@@ -496,6 +604,7 @@ export type SkuTurnoverItem = {
   category: string
   units_sold: number
   available_qty: number
+  avg_daily_available_qty?: number
   reserved_qty: number
   turnover_rate: string
   low_stock: boolean
@@ -519,6 +628,7 @@ export type InventoryTurnoverResponse = {
   end_date: string
   total_units_sold: number
   total_available_qty: number
+  total_avg_daily_available_qty?: number
   overall_turnover_rate: string
   low_stock_count: number
   low_stock_threshold: number
@@ -670,6 +780,32 @@ export function useCatalogQuery(auth: ShopReadProps) {
   })
 }
 
+export function useCatalogSkuDetailQuery(auth: ShopReadProps, skuId: string, enabled: boolean) {
+  return useQuery({
+    queryKey: ["shop", auth.shopId, "catalog", "detail", skuId],
+    queryFn: ({ signal }) => fetchShopJson<CatalogSkuDetail>(`catalog/${skuId}`, auth, { signal }),
+    enabled,
+  })
+}
+
+export function updateCatalogSkuRequest(
+  auth: ShopReadProps,
+  skuId: string | number,
+  payload: CatalogSkuUpdateRequest,
+) {
+  return fetchShopJson<CatalogSkuDetail>(`catalog/${skuId}`, auth, { method: "PATCH", payload })
+}
+
+export function useWorkspaceSearchQuery(auth: ShopReadProps | null | undefined, keyword: string, enabled: boolean) {
+  const q = keyword.trim()
+  return useQuery({
+    queryKey: ["shop", auth?.shopId ?? 0, "search", q],
+    queryFn: ({ signal }) =>
+      fetchShopJson<WorkspaceSearchResponse>(`search?q=${encodeURIComponent(q)}&limit=20`, auth!, { signal }),
+    enabled: Boolean(auth && enabled && q.length > 0),
+  })
+}
+
 export function useInventoryOverviewQuery(auth: ShopReadProps, enabled: boolean) {
   return useQuery({
     queryKey: ["shop", auth.shopId, "inventory"],
@@ -683,13 +819,15 @@ export function useInventoryMovementsQuery(
   skuCode: string,
   movementType: string,
   enabled: boolean,
+  days?: number,
 ) {
   const params = new URLSearchParams()
   if (skuCode) params.set("sku_code", skuCode)
   if (movementType) params.set("movement_type", movementType)
+  if (days !== undefined) params.set("days", String(days))
   const suffix = params.toString() ? `inventory/movements?${params.toString()}` : "inventory/movements"
   return useQuery({
-    queryKey: ["shop", auth.shopId, "inventory", "movements", skuCode, movementType],
+    queryKey: ["shop", auth.shopId, "inventory", "movements", skuCode, movementType, days ?? "all"],
     queryFn: ({ signal }) => fetchShopJson<InventoryMovementItem[]>(suffix, auth, { signal }),
     enabled,
   })
@@ -796,6 +934,29 @@ export function submitPromotionRequest(
   return fetchShopJson<PromotionSubmitResponse>("promotions", auth, { payload, idempotencyKey })
 }
 
+export function previewPromotionCheckRequest(auth: ShopReadProps, payload: PromotionPreviewCheckRequest) {
+  return fetchShopJson<PromotionPreviewCheckResponse>("promotions/preview-check", auth, { payload })
+}
+
+export function savePromotionDraftRequest(
+  auth: ShopReadProps,
+  payload: { name?: string; sku_code: string; discount: string; start_date: string; duration_days: number },
+) {
+  return fetchShopJson<PromotionDetail>("promotions/draft", auth, { payload })
+}
+
+export function submitPromotionDraftRequest(
+  auth: ShopReadProps,
+  promotionId: number,
+  payload?: { name?: string; sku_code: string; discount: string; start_date: string; duration_days: number },
+  idempotencyKey?: string,
+) {
+  return fetchShopJson<PromotionSubmitResponse>(`promotions/${promotionId}/submit`, auth, {
+    payload: payload ?? {},
+    idempotencyKey,
+  })
+}
+
 export function cancelPromotionRequest(auth: ShopReadProps, promotionId: number) {
   return fetchShopJson<PromotionDetail>(`promotions/${promotionId}/cancel`, auth, { payload: {} })
 }
@@ -841,6 +1002,10 @@ export function useJobDetailQuery(auth: ShopReadProps, jobId: string, enabled: b
 
 export function retryJobRequest(auth: ShopReadProps, jobId: number) {
   return fetchShopJson<JobRetryResponse>(`jobs/${jobId}/retry`, auth, { payload: {} })
+}
+
+export function addJobManualNoteRequest(auth: ShopReadProps, jobId: number, note: string) {
+  return fetchShopJson<JobDetail>(`jobs/${jobId}/notes`, auth, { payload: { note } })
 }
 
 export function useNotificationsQuery(auth: ShopReadProps, unreadOnly: boolean) {
@@ -1036,6 +1201,70 @@ export type AgentTraceListResponse = {
   total: number
 }
 
+export type FlatCallRecordItem = {
+  call_id: string
+  task_id: number
+  task_no: string
+  call_type: "model" | "tool"
+  purpose: string
+  target: string
+  status: string
+  duration_ms: number
+  error?: string | null
+  summary: string
+  trace_id?: string | null
+  created_at: string
+}
+
+export type FlatCallListResponse = {
+  items: FlatCallRecordItem[]
+  total: number
+}
+
+export type FlatCallImpactStep = {
+  title: string
+  detail: string
+  status: "done" | "failed" | "blocked"
+}
+
+export type FlatCallDetailResponse = FlatCallRecordItem & {
+  shop_name: string
+  actor_name: string
+  task_type: string
+  task_status: string
+  user_message: string
+  llm_provider?: string | null
+  model_name?: string | null
+  impact_steps: FlatCallImpactStep[]
+  advice: string
+}
+
+export function useShopFlatCallsQuery(
+  auth: ShopReadProps,
+  filters: { callType?: string; status?: string; traceId?: string; keyword?: string },
+  enabled = true,
+) {
+  const params = new URLSearchParams()
+  if (filters.callType && filters.callType !== "all") params.set("call_type", filters.callType)
+  if (filters.status && filters.status !== "all") params.set("status", filters.status)
+  if (filters.traceId?.trim()) params.set("trace_id", filters.traceId.trim())
+  if (filters.keyword?.trim()) params.set("keyword", filters.keyword.trim())
+  const path = params.toString() ? `agent/calls?${params.toString()}` : "agent/calls"
+  return useQuery({
+    queryKey: ["shop", auth.shopId, "agent", "calls", filters],
+    queryFn: ({ signal }) => fetchShopJson<FlatCallListResponse>(path, auth, { signal }),
+    enabled,
+  })
+}
+
+export function useShopFlatCallDetailQuery(auth: ShopReadProps, callId: string, enabled: boolean) {
+  return useQuery({
+    queryKey: ["shop", auth.shopId, "agent", "calls", "detail", callId],
+    queryFn: ({ signal }) => fetchShopJson<FlatCallDetailResponse>(`agent/calls/${encodeURIComponent(callId)}`, auth, { signal }),
+    enabled,
+  })
+}
+
 export function useShopAuditLogs(
   auth: ShopReadProps,
   filters: { action?: string; keyword?: string; traceId?: string; businessDate?: string },
@@ -1094,6 +1323,9 @@ export type OrgMemberItem = {
   capabilities: string[]
   data_boundary: string
   forbidden_actions: string[]
+  last_audit_id?: number | null
+  last_change_before?: string | null
+  last_change_after?: string | null
 }
 
 export type OrgMemberListResponse = {
@@ -1104,6 +1336,7 @@ export type OrgMemberListResponse = {
 
 export type OrgShopOverviewItem = {
   id: number
+  shop_code?: string
   name: string
   platform: string
   timezone: string
@@ -1114,7 +1347,9 @@ export type OrgShopOverviewItem = {
 
 export type OrgShopListResponse = {
   organization_id: number
+  organization_code?: string
   organization_name: string
+  organization_status?: string
   items: OrgShopOverviewItem[]
 }
 
@@ -1258,6 +1493,15 @@ export function disableSandboxFaultRequest(auth: ApiAuthProps, ruleId: number) {
   return fetchApiJson<SandboxFaultRuleItem>(`sandbox/faults/${ruleId}`, auth, { method: "DELETE" })
 }
 
+export type ConversationMemorySummary = {
+  summary_text: string
+  summarized_message_count: number
+  window_size: number
+  key_entities: string[]
+  estimated_tokens_saved: number
+  updated_at: string
+}
+
 export type AgentSessionSummary = {
   id: number
   shop_id: number
@@ -1266,6 +1510,8 @@ export type AgentSessionSummary = {
   last_kind: string | null
   has_pending_plan: boolean
   awaiting_follow_up: "promotion" | "refund" | "price_change" | null
+  interrupted_workflows?: number
+  memory_summary?: ConversationMemorySummary | null
   created_at: string
   updated_at: string
 }
@@ -1284,6 +1530,8 @@ export type AgentSessionDetail = {
   title: string
   has_pending_plan: boolean
   awaiting_follow_up: "promotion" | "refund" | "price_change" | null
+  interrupted_workflows?: number
+  memory_summary?: ConversationMemorySummary | null
   created_at: string
   updated_at: string
   messages: AgentSessionMessageItem[]
@@ -1294,12 +1542,74 @@ export type AgentSessionDeleteResponse = {
   session_id: number
 }
 
+export type ApprovalResolutionSummary = {
+  approval_id: number
+  approval_no: string
+  resource_type: string
+  resource_no: string
+  decision: "approved" | "rejected"
+  approver_name: string
+  decision_comment?: string | null
+  execution_status?: string | null
+  execution_message: string
+  job_no?: string | null
+  thread_id: string
+  resumed_at: string
+}
+
+export type CheckpointStepItem = {
+  checkpoint_id: string
+  parent_checkpoint_id?: string | null
+  step?: number | null
+  source?: string | null
+  next_nodes: string[]
+  writes_keys: string[]
+  interrupted: boolean
+  state_preview: Record<string, unknown>
+  created_at: string
+}
+
+export type ApprovalWorkflowTrace = {
+  approval_id: number
+  approval_no: string
+  resource_type: string
+  thread_id: string
+  status: "interrupted" | "resumed_approved" | "resumed_rejected" | "cancelled"
+  interrupt_payload?: Record<string, unknown> | null
+  resume_payload?: Record<string, unknown> | null
+  resumed_message_id?: number | null
+  created_at: string
+  resumed_at?: string | null
+  history: CheckpointStepItem[]
+}
+
+export type AgentSessionCheckpointsResponse = {
+  session_id: number
+  shop_id: number
+  main_thread_id: string
+  main_history: CheckpointStepItem[]
+  approval_workflows: ApprovalWorkflowTrace[]
+}
+
 export function fetchAgentSessions(auth: ShopReadProps, limit = 30, signal?: AbortSignal) {
   return fetchShopJson<AgentSessionSummary[]>(`agent/sessions?limit=${limit}`, auth, { signal })
 }
 
 export function fetchAgentSessionDetail(auth: ShopReadProps, sessionId: number, signal?: AbortSignal) {
   return fetchShopJson<AgentSessionDetail>(`agent/sessions/${sessionId}`, auth, { signal })
+}
+
+export function fetchAgentSessionCheckpoints(
+  auth: ShopReadProps,
+  sessionId: number,
+  limit = 30,
+  signal?: AbortSignal,
+) {
+  return fetchShopJson<AgentSessionCheckpointsResponse>(
+    `agent/sessions/${sessionId}/checkpoints?limit=${limit}`,
+    auth,
+    { signal },
+  )
 }
 
 export function renameAgentSessionRequest(auth: ShopReadProps, sessionId: number, title: string) {

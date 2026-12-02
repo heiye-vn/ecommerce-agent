@@ -33,9 +33,9 @@
 
 .page h1 {
   margin: 0 0 6px;
-  font-size: 32px;
-  font-weight: 550;
-  line-height: 1.25;
+  font-size: 28px;
+  font-weight: 500;
+  line-height: 1.28;
 }
 
 .summary {
@@ -73,6 +73,7 @@
   font-size: 14px;
   font-weight: 500;
   cursor: pointer;
+  transition: border-color 150ms ease, background-color 150ms ease, color 150ms ease;
 }
 
 .viewTab:hover {
@@ -124,7 +125,7 @@
 .metricItem dd {
   margin: 6px 0 4px;
   font-size: 28px;
-  font-weight: 600;
+  font-weight: 550;
   line-height: 1.15;
   color: #000000;
   font-variant-numeric: tabular-nums;
@@ -162,7 +163,7 @@
 .panelHeader h2 {
   margin: 0;
   font-size: 16px;
-  font-weight: 600;
+  font-weight: 550;
 }
 
 .pill,
@@ -212,7 +213,7 @@
 }
 
 .rankCode {
-  font-weight: 600;
+  font-weight: 550;
   color: #000000;
 }
 
@@ -235,7 +236,7 @@
 
 .rankQty {
   text-align: right;
-  font-weight: 600;
+  font-weight: 550;
   color: #000000;
 }
 
@@ -248,8 +249,8 @@
 
 .methodologyCard h2 {
   margin: 0 0 10px;
-  font-size: 15px;
-  font-weight: 600;
+  font-size: 14px;
+  font-weight: 550;
 }
 
 .noticeBox {
@@ -274,7 +275,7 @@
 .headline {
   margin: 0 0 10px;
   font-size: 18px;
-  font-weight: 600;
+  font-weight: 550;
   color: #000000;
 }
 
@@ -292,7 +293,7 @@
 .subSectionTitle {
   margin: 14px 0 8px;
   font-size: 14px;
-  font-weight: 600;
+  font-weight: 550;
   color: #000000;
 }
 

@@ -1,8 +1,8 @@
-import { Alert, Button, Select, Spin, Table } from "antd"
+import { Alert, Button, Input, Select, Spin, Table } from "antd"
 import type { TableColumnsType } from "antd"
 import type * as echarts from "echarts"
 import { useMemo, useState } from "react"
-import { Link, useSearchParams } from "react-router-dom"
+import { Link, useNavigate, useSearchParams } from "react-router-dom"
 
 import { ApiError } from "../../api/client"
 import {
@@ -185,8 +185,8 @@ function OverviewTab({
   )
 }
 
-function DailyReportTab(props: AnalyticsPageProps) {
-  const query = useDailyReportQuery(props, true)
+function DailyReportTab({ reportDate, ...props }: AnalyticsPageProps & { reportDate: string }) {
+  const query = useDailyReportQuery(props, true, reportDate)
   const data = query.isSuccess ? query.data : undefined
 
   if (query.isPending || query.isRefetching) {
@@ -284,7 +284,7 @@ function DailyReportTab(props: AnalyticsPageProps) {
 const turnoverColumns: TableColumnsType<SkuTurnoverItem> = [
   {
     title: "SKU / 商品",
-    width: "32%",
+    width: "28%",
     dataIndex: "sku_code",
     render: (code: string, row) => (
       <div>
@@ -293,19 +293,20 @@ const turnoverColumns: TableColumnsType<SkuTurnoverItem> = [
       </div>
     ),
   },
-  { title: "售出件数", width: "16%", dataIndex: "units_sold", align: "right", className: styles.number },
-  { title: "当前可售", width: "16%", dataIndex: "available_qty", align: "right", className: styles.number },
+  { title: "售出件数", width: "14%", dataIndex: "units_sold", align: "right", className: styles.number },
   {
-    title: "周转率",
+    title: "日均可售库存",
     width: "16%",
-    dataIndex: "turnover_rate",
+    dataIndex: "avg_daily_available_qty",
     align: "right",
     className: styles.number,
-    render: (val: string) => `${Number(val).toFixed(2)}`,
+    render: (val: number | undefined, row) => `${val ?? row.available_qty} 件`,
   },
+  { title: "周转率", width: "14%", dataIndex: "turnover_rate", align: "right", className: styles.number, render: (val: string) => `${Number(val).toFixed(2)}` },
+  { title: "当前可售", width: "14%", dataIndex: "available_qty", align: "right", className: styles.number },
   {
     title: "提示",
-    width: "20%",
+    width: "14%",
     render: (_, row) => (
       row.low_stock
         ? <span className={styles.pillWarn}>低库存</span>
@@ -397,12 +398,19 @@ function TurnoverTab({ days, ...props }: AnalyticsPageProps & { days: number }) 
 }
 
 export default function AnalyticsPage(props: AnalyticsPageProps) {
+  const navigate = useNavigate()
   const [searchParams] = useSearchParams()
   const paramTab = searchParams.get("tab")
   const initialTab: AnalyticsTab =
     paramTab === "report" || paramTab === "turnover" ? paramTab : "overview"
   const [activeTab, setActiveTab] = useState<AnalyticsTab>(initialTab)
   const [days, setDays] = useState<number>(7)
+  const [reportDate, setReportDate] = useState<string>("")
+
+  const agentAskQuery =
+    activeTab === "turnover"
+      ? encodeURIComponent(`分析最近 ${days} 天库存周转率、低库存 SKU 和退款率变化`)
+      : encodeURIComponent("总结当前店铺经营表现、近 7 天销量与库存预警")
 
   return (
     <main className={styles.page}>
@@ -418,7 +426,15 @@ export default function AnalyticsPage(props: AnalyticsPageProps) {
           </p>
         </div>
         <div className={styles.headerActions}>
-          {activeTab !== "report" && (
+          {activeTab === "report" ? (
+            <Input
+              aria-label="日报日期"
+              type="date"
+              value={reportDate}
+              onChange={e => setReportDate(e.target.value)}
+              style={{ width: 156 }}
+            />
+          ) : (
             <Select<number>
               className={styles.rangeSelect}
               aria-label="统计周期"
@@ -431,11 +447,11 @@ export default function AnalyticsPage(props: AnalyticsPageProps) {
               onChange={setDays}
             />
           )}
-          <Button
-            onClick={() => setActiveTab(activeTab === "report" ? "overview" : "report")}
-          >
-            {activeTab === "report" ? "返回指标看板" : "查看经营日报"}
-          </Button>
+          {activeTab === "overview" ? (
+            <Button onClick={() => setActiveTab("report")}>查看经营日报</Button>
+          ) : (
+            <Button onClick={() => navigate(`/?q=${agentAskQuery}`)}>用 Agent 查数</Button>
+          )}
         </div>
       </div>
 
@@ -472,7 +488,7 @@ export default function AnalyticsPage(props: AnalyticsPageProps) {
       {activeTab === "overview" && (
         <OverviewTab {...props} days={days} onGoReport={() => setActiveTab("report")} />
       )}
-      {activeTab === "report" && <DailyReportTab {...props} />}
+      {activeTab === "report" && <DailyReportTab {...props} reportDate={reportDate} />}
       {activeTab === "turnover" && <TurnoverTab {...props} days={days} />}
     </main>
   )

@@ -1,0 +1,94 @@
+.searchInput {
+  margin-bottom: 12px;
+}
+
+.resultList {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 360px;
+  overflow-y: auto;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.resultItem {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  padding: 10px 12px;
+  background: #fbfbf5;
+  border: 1px solid #e4e4e7;
+  border-radius: 10px;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.resultItem:hover {
+  border-color: #000000;
+  background: #ffffff;
+}
+
+.resultLeft {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.resultLeft strong {
+  color: #000000;
+  font-size: 14px;
+  font-weight: 550;
+}
+
+.resultLeft span {
+  color: #71717a;
+  font-size: 12px;
+}
+
+.kindBadge {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 10px;
+  border-radius: 9999px;
+  background: #d4f9e0;
+  color: #000000;
+  font-size: 12px;
+  font-weight: 550;
+  flex-shrink: 0;
+}
+
+.emptyHint {
+  padding: 18px 8px;
+  color: #71717a;
+  font-size: 13px;
+  text-align: center;
+}
+
+.quickRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.quickBtn {
+  height: 30px;
+  padding: 0 12px;
+  background: #ffffff;
+  border: 1px solid #e4e4e7;
+  border-radius: 9999px;
+  color: #18181b;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.quickBtn:hover {
+  border-color: #000000;
+}

@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query"
-import { Alert, App as AntApp, Button, Input, InputNumber, Select, Table } from "antd"
+import { Alert, App as AntApp, Button, Input, InputNumber, Modal, Select, Table } from "antd"
 import type { ColumnsType } from "antd/es/table"
 import { useState } from "react"
 import { useNavigate } from "react-router-dom"
@@ -48,6 +48,7 @@ export default function SandboxPage({
   const [customDate, setCustomDate] = useState("2026-11-22")
   const [busyAction, setBusyAction] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
+  const [samplesOpen, setSamplesOpen] = useState(false)
 
   const canAccess = isOrgAdmin && sandboxMode
   const statusQuery = useSandboxStatus(auth, canAccess)
@@ -270,6 +271,7 @@ export default function SandboxPage({
                 >
                   初始化测试数据
                 </Button>
+                <Button onClick={() => setSamplesOpen(true)}>查看预置样例</Button>
                 <Button
                   loading={busyAction === "clock"}
                   onClick={() => {
@@ -447,6 +449,23 @@ export default function SandboxPage({
           </section>
         </div>
       </div>
+      <Modal
+        title="沙箱预置演示样例"
+        open={samplesOpen}
+        onCancel={() => setSamplesOpen(false)}
+        footer={[
+          <Button key="close" type="primary" onClick={() => setSamplesOpen(false)}>关闭</Button>,
+        ]}
+      >
+        <ul style={{ margin: 0, paddingLeft: 18, lineHeight: 1.8 }}>
+          <li><strong>正常促销达标：</strong><code>SKU-001</code>（可售 300 件 ≥ 100 件门槛，近 7 天销量 120 件）</li>
+          <li><strong>低库存预警与拦截：</strong><code>SKU-005</code>（硅胶杯盖，可售 18 件 &lt; 30 件预警线，触发低库存通知）</li>
+          <li><strong>商品下架复核拦截：</strong><code>SKU-022</code>（随行杯套已下架，审批后排期触发业务复核失败）</li>
+          <li><strong>时段冲突样例：</strong>同一店铺同 SKU 重叠促销时间窗将返回 <code>409 PROMOTION_SCHEDULE_CONFLICT</code></li>
+          <li><strong>订单异常与重复退款防护：</strong><code>ORD-20261111-01</code> / <code>ORD-20261111-02</code> 及在途退款互斥校验</li>
+          <li><strong>知识库检索隔离样例：</strong><code>DOC-001 ~ DOC-005</code>（含已索引、索引中与角色可见范围边界）</li>
+        </ul>
+      </Modal>
     </main>
   )
 }

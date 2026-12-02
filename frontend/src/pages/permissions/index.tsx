@@ -52,6 +52,13 @@ export default function PermissionsPage({
   const [editShopIds, setEditShopIds] = useState<number[]>([])
   const [editStatus, setEditStatus] = useState<"active" | "disabled">("active")
   const [actionError, setActionError] = useState<string | null>(null)
+  const [recentChange, setRecentChange] = useState<{
+    name: string
+    roleLabel: string
+    before: string
+    after: string
+    auditId: number
+  } | null>(null)
 
   const membersQuery = useOrgMembers(
     auth,
@@ -170,6 +177,13 @@ export default function PermissionsPage({
       })
       setSelectedUserId(updated.user_id)
       setEditMember(null)
+      setRecentChange({
+        name: updated.name,
+        roleLabel: updated.role_label,
+        before: updated.last_change_before ?? editMember.scope_summary,
+        after: updated.last_change_after ?? updated.scope_summary,
+        auditId: updated.last_audit_id ?? updated.user_id,
+      })
       await queryClient.invalidateQueries({ queryKey: ["org"] })
       message?.success?.(`已更新 ${updated.name} 的角色与授权范围`)
     } catch (error) {
@@ -234,34 +248,59 @@ export default function PermissionsPage({
   ]
 
   const shopColumns: ColumnsType<OrgShopOverviewItem> = [
-    { title: "店铺名称", dataIndex: "name", key: "name" },
-    { title: "平台渠道", dataIndex: "platform", key: "platform", width: 110 },
-    { title: "店铺时区", dataIndex: "timezone", key: "timezone", width: 150 },
+    {
+      title: "店铺 / 编号",
+      key: "name",
+      render: (_val, row) => (
+        <div>
+          <div className={styles.memberName}>{row.name}</div>
+          <div className={styles.memberSub}>{row.shop_code || `SHOP-${String(row.id).padStart(3, "0")}`}</div>
+        </div>
+      ),
+    },
+    { title: "平台渠道", dataIndex: "platform", key: "platform", width: 100 },
+    { title: "店铺时区", dataIndex: "timezone", key: "timezone", width: 136 },
     {
       title: "授权成员数",
       dataIndex: "member_count",
       key: "member_count",
-      width: 110,
+      width: 102,
       render: (v: number) => `${v} 人`,
     },
     {
       title: "SKU 数量",
       dataIndex: "sku_count",
       key: "sku_count",
-      width: 100,
+      width: 92,
       render: (v: number) => `${v} 个`,
     },
     {
       title: "状态",
       dataIndex: "status",
       key: "status",
-      width: 90,
+      width: 82,
       render: (val: string) => (
         <span
           className={`${styles.statusPill} ${val === "active" ? styles.statusActive : styles.statusDisabled}`}
         >
-          {val === "active" ? "正常" : "停用"}
+          {val === "active" ? "启用" : "停用"}
         </span>
+      ),
+    },
+    {
+      title: "操作",
+      key: "action",
+      width: 98,
+      render: (_val, row) => (
+        <Button
+          size="small"
+          onClick={() => {
+            setShopFilter(row.id)
+            setActiveTab("members")
+          }}
+        >
+          查看店铺
+        </Button>
       ),
     },
   ]
@@ -291,6 +330,18 @@ export default function PermissionsPage({
           showIcon
           style={{ marginBottom: 14 }}
           message={membersQuery.error instanceof ApiError ? membersQuery.error.message : "加载成员列表失败"}
+        />
+      )}
+
+      {recentChange && (
+        <Alert
+          type="success"
+          showIcon
+          closable
+          onClose={() => setRecentChange(null)}
+          style={{ marginBottom: 14 }}
+          message={`成员授权已更新 · ${recentChange.name}（${recentChange.roleLabel}）`}
+          description={`变更前：${recentChange.before} → 变更后：${recentChange.after} · 关联审计 AUD-${recentChange.auditId}`}
         />
       )}
 
@@ -426,20 +477,57 @@ export default function PermissionsPage({
             key: "shops",
             label: "组织与店铺",
             children: (
-              <section className={styles.panel}>
-                <div className={styles.toolbar}>
-                  <strong>{shopsQuery.data?.organization_name ?? "当前组织"}</strong>
-                  <span className={styles.tableCount}>共 {shops.length} 家店铺</span>
-                </div>
-                <Table
-                  className={styles.table}
-                  rowKey="id"
-                  columns={shopColumns}
-                  dataSource={shops}
-                  loading={shopsQuery.isLoading}
-                  pagination={false}
-                />
-              </section>
+              <div className={styles.layoutGrid}>
+                <section className={styles.panel}>
+                  <div className={styles.toolbar}>
+                    <strong>店铺列表（{shopsQuery.data?.organization_name ?? "当前组织"}）</strong>
+                    <span className={styles.tableCount}>共 {shops.length} 家店铺</span>
+                  </div>
+                  <Table
+                    className={styles.table}
+                    rowKey="id"
+                    columns={shopColumns}
+                    dataSource={shops}
+                    loading={shopsQuery.isLoading}
+                    pagination={false}
+                  />
+                </section>
+
+                <aside className={styles.sideStack}>
+                  <section className={styles.sideCard} aria-label="组织详情">
+                    <div className={styles.sideHeader}>
+                      <h2>组织详情</h2>
+                      <span className={`${styles.statusPill} ${styles.statusActive}`}>组织范围</span>
+                    </div>
+                    <div className={styles.detailBody}>
+                      <div className={styles.metaRow}>
+                        <span className={styles.metaLabel}>组织名称</span>
+                        <span className={styles.metaValue}>{shopsQuery.data?.organization_name ?? "轻食零售组织"}</span>
+                      </div>
+                      <div className={styles.metaRow}>
+                        <span className={styles.metaLabel}>组织编号</span>
+                        <span className={styles.metaValue}>
+                          {shopsQuery.data?.organization_code || `ORG-${String(shopsQuery.data?.organization_id ?? 1).padStart(3, "0")}`}
+                        </span>
+                      </div>
+                      <div className={styles.metaRow}>
+                        <span className={styles.metaLabel}>组织状态</span>
+                        <span className={styles.metaValue}>
+                          {shopsQuery.data?.organization_status === "disabled" ? "已停用" : "启用"}
+                        </span>
+                      </div>
+                      <div className={styles.metaRow}>
+                        <span className={styles.metaLabel}>店铺数</span>
+                        <span className={styles.metaValue}>{shops.length} 个</span>
+                      </div>
+                      <div className={styles.metaRow}>
+                        <span className={styles.metaLabel}>授权边界</span>
+                        <span className={styles.metaValue}>店铺级成员仅访问指定店铺；组织管理员跨全组织。</span>
+                      </div>
+                    </div>
+                  </section>
+                </aside>
+              </div>
             ),
           },
         ]}

@@ -9,3 +9,23 @@ html, body, #root {
   min-height: 100%;
   background: #fbfbf5;
 }
+
+body {
+  font-family: Inter Variable, Inter, Helvetica, Arial, sans-serif;
+  font-feature-settings: "ss03";
+}
+
+button {
+  cursor: pointer;
+}
+
+button:disabled {
+  cursor: default;
+}
+
+button:focus-visible,
+a:focus-visible,
+[role="tab"]:focus-visible {
+  outline: 3px solid #000000;
+  outline-offset: 2px;
+}

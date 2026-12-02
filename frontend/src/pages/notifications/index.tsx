@@ -1,4 +1,4 @@
-import { BellOutlined, DollarOutlined, SafetyCertificateOutlined, ScheduleOutlined, TagOutlined } from "@ant-design/icons"
+import { BellOutlined, DollarOutlined, InboxOutlined, SafetyCertificateOutlined, ScheduleOutlined, TagOutlined } from "@ant-design/icons"
 import { useQueryClient } from "@tanstack/react-query"
 import { Alert, App as AntApp, Button, Spin } from "antd"
 import { useState } from "react"
@@ -32,6 +32,7 @@ function categoryIcon(category: NotificationCategory) {
   if (category === "job") return <ScheduleOutlined />
   if (category === "promotion" || category === "price_change") return <TagOutlined />
   if (category === "refund") return <DollarOutlined />
+  if (category === "inventory") return <InboxOutlined />
   return <BellOutlined />
 }
 
@@ -42,6 +43,7 @@ function targetLink(item: NotificationItem): { to: string; label: string } | nul
   if (item.resource_type === "refund") return { to: `/orders/refunds/${item.resource_id}`, label: "查看退款" }
   if (item.resource_type === "price_change") return { to: `/catalog/price-changes/${item.resource_id}`, label: "查看调价" }
   if (item.resource_type === "job") return { to: `/tasks/${item.resource_id}`, label: "处理任务" }
+  if (item.resource_type === "sku") return { to: `/catalog/${item.resource_id}`, label: "查看库存" }
   return null
 }
 

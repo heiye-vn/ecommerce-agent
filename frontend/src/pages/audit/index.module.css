@@ -30,9 +30,9 @@
 
 .page h1 {
   margin: 0 0 6px;
-  font-size: 32px;
-  font-weight: 550;
-  line-height: 1.24;
+  font-size: 28px;
+  font-weight: 500;
+  line-height: 1.28;
 }
 
 .summary {
@@ -271,4 +271,72 @@
   color: #52525b;
   font-size: 13px;
   line-height: 1.5;
+}
+
+.inlineLink {
+  color: #000000;
+  font-size: 12px;
+  font-weight: 550;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  white-space: nowrap;
+}
+
+.viewSwitch {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.linkBtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 34px;
+  padding: 0 14px;
+  border-radius: 9999px;
+  border: 1px solid #e4e4e7;
+  background: #ffffff;
+  color: #000000;
+  font-size: 13px;
+  font-weight: 550;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.linkBtn:hover {
+  border-color: #000000;
+  color: #000000;
+}
+
+.impactList {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.impactItem {
+  padding: 10px 12px;
+  border: 1px solid #e4e4e7;
+  border-radius: 10px;
+  background: #fbfbf5;
+}
+
+.impactTop {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+  font-size: 13px;
+  font-weight: 550;
+}
+
+.impactDetail {
+  color: #52525b;
+  font-size: 12px;
+  line-height: 1.45;
 }

@@ -9,6 +9,8 @@ export type ShopAccess = {
   name: string
   timezone?: string
   roles: string[]
+  unread_notifications?: number
+  pending_approvals?: number
 }
 
 export type Session = {

@@ -1,15 +1,17 @@
 import { SearchOutlined } from "@ant-design/icons"
 import { useQueryClient } from "@tanstack/react-query"
-import { Alert, App as AntApp, Button, Input, Select, Spin, Table } from "antd"
+import { Alert, App as AntApp, Button, Input, Modal, Select, Spin, Table } from "antd"
 import type { TableColumnsType } from "antd"
 import { useState } from "react"
-import { Link, useParams } from "react-router-dom"
+import { Link, useNavigate, useParams } from "react-router-dom"
 
 import { ApiError } from "../../api/client"
 import {
+  addJobManualNoteRequest,
   retryJobRequest,
   useJobDetailQuery,
   useJobsQuery,
+  type AgentToolCallTraceItem,
   type JobStatus,
   type JobSummary,
   type JobTab,
@@ -106,10 +108,15 @@ function Feedback({
   return <Alert showIcon type="error" message="任务数据加载失败" action={<Button onClick={onRetry}>重试</Button>} />
 }
 
+const pageSize = 8
+
 function TaskList(props: PageProps) {
   const [tab, setTab] = useState<JobTab>("all")
   const [typeFilter, setTypeFilter] = useState("")
+  const [statusFilter, setStatusFilter] = useState("")
+  const [updatedDate, setUpdatedDate] = useState("")
   const [search, setSearch] = useState("")
+  const [page, setPage] = useState(1)
   const query = useJobsQuery(props, tab)
   const ready = query.isSuccess
   const rows = ready ? query.data : []
@@ -119,7 +126,11 @@ function TaskList(props: PageProps) {
       || row.resource_no.toLowerCase().includes(term)
       || row.resource_name.toLowerCase().includes(term))
     && (!typeFilter || row.job_type === typeFilter)
+    && (!statusFilter || row.status === statusFilter)
+    && (!updatedDate || new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Shanghai" }).format(new Date(row.updated_at)) === updatedDate)
   ))
+  const pages = Math.max(1, Math.ceil(filtered.length / pageSize))
+  const currentPage = Math.min(page, pages)
   const attentionCount = rows.filter(
     row => row.status === "dead_lettered" || row.status === "failed" || row.status === "retrying",
   ).length
@@ -127,7 +138,7 @@ function TaskList(props: PageProps) {
   const columns: TableColumnsType<JobSummary> = [
     {
       title: "任务编号 / 类型",
-      width: "22%",
+      width: "18%",
       dataIndex: "job_no",
       render: (no: string, row) => (
         <div className={styles.cellStack}>
@@ -138,7 +149,7 @@ function TaskList(props: PageProps) {
     },
     {
       title: "业务对象",
-      width: "26%",
+      width: "21%",
       dataIndex: "resource_no",
       render: (no: string, row) => (
         <div className={styles.cellStack}>
@@ -148,28 +159,36 @@ function TaskList(props: PageProps) {
       ),
     },
     {
+      title: "当前阶段",
+      width: "18%",
+      dataIndex: "current_stage",
+      render: (stage: string | undefined, row) => (
+        <span>{stage || (row.last_error ? row.last_error.slice(0, 24) : "正常流转")}</span>
+      ),
+    },
+    {
       title: "状态",
-      width: "14%",
+      width: "11%",
       dataIndex: "status",
       render: (status: JobStatus) => <StatusPill status={status} />,
     },
     {
       title: "重试次数",
-      width: "12%",
+      width: "10%",
       align: "right",
       className: styles.number,
       render: (_, row) => `${row.attempts} / ${row.max_attempts}`,
     },
     {
       title: "最后更新",
-      width: "14%",
+      width: "12%",
       dataIndex: "updated_at",
       className: styles.number,
       render: (val: string) => dateTime.format(new Date(val)),
     },
     {
       title: "操作",
-      width: "12%",
+      width: "10%",
       align: "right",
       render: (_, row) => (
         <Link
@@ -229,7 +248,7 @@ function TaskList(props: PageProps) {
             placeholder="搜索任务号或业务编号"
             value={search}
             disabled={!ready}
-            onChange={e => setSearch(e.target.value)}
+            onChange={e => { setSearch(e.target.value); setPage(1) }}
           />
           <Select
             className={styles.filter}
@@ -241,7 +260,27 @@ function TaskList(props: PageProps) {
               { value: "", label: "全部任务类型" },
               ...Object.entries(typeLabels).map(([value, label]) => ({ value, label })),
             ]}
-            onChange={setTypeFilter}
+            onChange={val => { setTypeFilter(val); setPage(1) }}
+          />
+          <Select
+            className={styles.filter}
+            aria-label="执行状态"
+            value={statusFilter}
+            disabled={!ready}
+            virtual={false}
+            options={[
+              { value: "", label: "全部执行状态" },
+              ...Object.entries(statusLabels).map(([value, label]) => ({ value, label })),
+            ]}
+            onChange={val => { setStatusFilter(val); setPage(1) }}
+          />
+          <Input
+            aria-label="更新时间"
+            type="date"
+            value={updatedDate}
+            disabled={!ready}
+            onChange={e => { setUpdatedDate(e.target.value); setPage(1) }}
+            style={{ width: 150 }}
           />
           {ready && <span className={styles.countText}>共 {filtered.length} 个任务</span>}
         </div>
@@ -252,7 +291,7 @@ function TaskList(props: PageProps) {
           columns={columns}
           tableLayout="fixed"
           pagination={false}
-          dataSource={filtered}
+          dataSource={filtered.slice((currentPage - 1) * pageSize, currentPage * pageSize)}
           locale={{
             emptyText: ready
               ? "当前视图下暂无后台任务。"
@@ -262,6 +301,11 @@ function TaskList(props: PageProps) {
         {ready && (
           <footer className={styles.footer}>
             <span aria-live="polite">共 {filtered.length} 条记录</span>
+            <nav className={styles.pager} aria-label="任务分页">
+              <Button size="small" disabled={currentPage <= 1} onClick={() => setPage(currentPage - 1)}>上一页</Button>
+              <span>{currentPage}</span>
+              <Button size="small" disabled={currentPage >= pages} onClick={() => setPage(currentPage + 1)}>下一页</Button>
+            </nav>
           </footer>
         )}
       </section>
@@ -271,14 +315,38 @@ function TaskList(props: PageProps) {
 
 function TaskDetailView({ jobId, ...props }: PageProps & { jobId: string }) {
   const { message } = AntApp.useApp()
+  const navigate = useNavigate()
   const queryClient = useQueryClient()
   const valid = /^[1-9]\d{0,9}$/.test(jobId) && Number(jobId) <= 2_147_483_647
   const query = useJobDetailQuery(props, jobId, valid)
   const detail = query.isSuccess ? query.data : undefined
 
   const [retrying, setRetrying] = useState(false)
+  const [noteOpen, setNoteOpen] = useState(false)
+  const [noteText, setNoteText] = useState("")
+  const [savingNote, setSavingNote] = useState(false)
   const [actionBanner, setActionBanner] = useState<{ type: "success" | "error"; text: string } | null>(null)
   const canOperate = props.shopRoles.includes("operator") || props.shopRoles.includes("admin")
+
+  async function handleAddNote() {
+    if (!detail || noteText.trim().length < 2) {
+      message?.warning?.("请输入至少 2 个字的处理意见。")
+      return
+    }
+    setSavingNote(true)
+    try {
+      await addJobManualNoteRequest(props, detail.id, noteText.trim())
+      await queryClient.invalidateQueries({ queryKey: ["shop", props.shopId, "jobs"] })
+      setNoteOpen(false)
+      setNoteText("")
+      setActionBanner({ type: "success", text: "已记录人工处理意见并写入不可变审计日志。" })
+      message?.success?.("已记录处理意见")
+    } catch (error) {
+      message?.error?.(error instanceof ApiError ? error.message : "记录处理意见失败。")
+    } finally {
+      setSavingNote(false)
+    }
+  }
 
   async function handleRetry() {
     if (!detail) return
@@ -380,16 +448,88 @@ function TaskDetailView({ jobId, ...props }: PageProps & { jobId: string }) {
 
               <section className={styles.card} aria-labelledby="boundary-heading">
                 <div className={styles.cardHeader}>
-                  <h2 id="boundary-heading">重试与补偿边界</h2>
+                  <h2 id="boundary-heading">{detail.status === "failed" ? "恢复路径" : "重试与补偿边界"}</h2>
                 </div>
                 <div className={styles.hintBox}>
                   {detail.retry_hint ??
                     "Consumer 基于 job_id 幂等消费并在数据库事务提交后手动 ACK；重复投递不会重复修改业务状态。"}
                 </div>
+                {detail.status === "failed" && (
+                  <div style={{ marginTop: 12 }}>
+                    <Button type="primary" onClick={() => navigate(resourcePath)}>
+                      修改方案并重新提交
+                    </Button>
+                  </div>
+                )}
               </section>
+
+              {(detail.tool_calls ?? []).length > 0 && (
+                <section className={styles.card} aria-labelledby="task-tools-heading">
+                  <div className={styles.cardHeader}>
+                    <h2 id="task-tools-heading">工具调用</h2>
+                    <Link
+                      className={styles.actionLink}
+                      to={`/audit?tab=traces${detail.trace_id ? `&trace=${encodeURIComponent(detail.trace_id)}` : ""}`}
+                    >
+                      查看调用记录
+                    </Link>
+                  </div>
+                  <Table<AgentToolCallTraceItem>
+                    rowKey="id"
+                    size="small"
+                    pagination={false}
+                    dataSource={detail.tool_calls}
+                    columns={[
+                      { title: "工具名称", dataIndex: "tool_name", key: "tool_name" },
+                      {
+                        title: "耗时",
+                        dataIndex: "duration_ms",
+                        key: "duration_ms",
+                        render: (v?: number | null) => `${v ?? 0} ms`,
+                      },
+                      { title: "状态", dataIndex: "status", key: "status" },
+                    ]}
+                  />
+                </section>
+              )}
+
+              {(detail.manual_notes ?? []).length > 0 && (
+                <section className={styles.card} aria-labelledby="manual-notes-heading">
+                  <div className={styles.cardHeader}>
+                    <h2 id="manual-notes-heading">人工处理意见</h2>
+                    <span className={styles.pill}>{detail.manual_notes?.length ?? 0} 条</span>
+                  </div>
+                  <ol className={styles.timeline}>
+                    {(detail.manual_notes ?? []).map(note => (
+                      <li key={note.id} className={styles.timelineItem}>
+                        <div>
+                          <strong>{note.actor_name}</strong>
+                          <p>{String(note.after_json?.note ?? "")}</p>
+                        </div>
+                        <span className={styles.timelineTime}>{dateTime.format(new Date(note.created_at))}</span>
+                      </li>
+                    ))}
+                  </ol>
+                </section>
+              )}
             </div>
 
             <aside className={styles.stack}>
+              {(detail.state_diff ?? []).length > 0 && (
+                <section className={styles.card} aria-labelledby="state-diff-heading">
+                  <div className={styles.cardHeader}>
+                    <h2 id="state-diff-heading">状态差异</h2>
+                    <span className={`${styles.pill} ${styles.pillDanger}`}>业务规则失败</span>
+                  </div>
+                  {(detail.state_diff ?? []).map(diff => (
+                    <div key={diff.label} className={styles.diffRow}>
+                      <span style={{ color: "#71717a" }}>{diff.label}</span>
+                      <strong>{diff.snapshot_value} → {diff.actual_value}</strong>
+                    </div>
+                  ))}
+                </section>
+              )}
+
               <section className={styles.card} aria-labelledby="result-heading">
                 <div className={styles.cardHeader}>
                   <h2 id="result-heading">{detail.can_retry ? "人工处理" : "执行结果"}</h2>
@@ -419,15 +559,51 @@ function TaskDetailView({ jobId, ...props }: PageProps & { jobId: string }) {
                       按原操作重试
                     </Button>
                   )}
+                  {detail.status === "dead_lettered" && canOperate && (
+                    <Button onClick={() => setNoteOpen(true)}>记录处理意见</Button>
+                  )}
                   <Link className={styles.outlineLinkBtn} to={resourcePath}>
                     {isRefundJob ? "查看退款详情" : isPriceJob ? "查看调价详情" : "查看促销活动详情"}
                   </Link>
                 </div>
               </section>
+
+              <section className={styles.card} aria-labelledby="task-audit-link-heading">
+                <div className={styles.cardHeader}>
+                  <h2 id="task-audit-link-heading">关联审计</h2>
+                </div>
+                <p style={{ margin: "0 0 10px", color: "#52525b", fontSize: 13 }}>
+                  已同步记录不可变业务审计事件，可按资源或 Trace ID 追溯执行前后状态。
+                </p>
+                <Link
+                  className={styles.actionLink}
+                  to={`/audit${detail.trace_id ? `?trace=${encodeURIComponent(detail.trace_id)}` : ""}`}
+                >
+                  查看审计记录
+                </Link>
+              </section>
             </aside>
           </div>
         </div>
       )}
+      <Modal
+        title="记录死信任务处理意见"
+        open={noteOpen}
+        onCancel={() => setNoteOpen(false)}
+        onOk={() => { void handleAddNote() }}
+        okText="保存处理意见"
+        cancelText="取消"
+        confirmLoading={savingNote}
+      >
+        <Input.TextArea
+          aria-label="人工处理意见"
+          rows={4}
+          maxLength={500}
+          placeholder="填写人工排查结论或线下处理说明（将写入不可变审计日志）…"
+          value={noteText}
+          onChange={e => setNoteText(e.target.value)}
+        />
+      </Modal>
     </main>
   )
 }
