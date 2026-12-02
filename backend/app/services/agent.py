@@ -3,17 +3,32 @@ from datetime import UTC, datetime
 from typing import Any, Literal
 
 from sqlalchemy import func, select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.agent.memory import (
+    DEFAULT_SLIDING_WINDOW_MESSAGES,
+    DEFAULT_SUMMARIZE_THRESHOLD_MESSAGES,
+    build_incremental_memory_summary,
+)
+from app.core.config import AppSettings
 from app.core.errors import AppError
 from app.core.telemetry import get_trace_id
-from app.models.agent import AgentMessage, AgentSession, AgentTask, AgentToolCall
+from app.models.agent import (
+    AgentApprovalWorkflow,
+    AgentMessage,
+    AgentSession,
+    AgentTask,
+    AgentToolCall,
+    LangGraphCheckpoint,
+    LangGraphCheckpointWrite,
+)
 from app.schemas.agent import (
     AgentAnswer,
     AgentSessionDeleteResponse,
     AgentSessionDetail,
     AgentSessionMessageItem,
     AgentSessionSummary,
+    ConversationMemorySummary,
     PendingPriceChangePlan,
     PendingPromotionPlan,
     PendingRefundPlan,
@@ -34,7 +49,20 @@ class LoadedSessionContext:
     prior_price_change: PriceChangeContext | None = None
     pending_price_change_plan: PendingPriceChangePlan | None = None
     research_context: ResearchContext | None = None
+    memory_summary: ConversationMemorySummary | None = None
     cross_shop: bool = False
+
+
+def _extract_memory_summary(context_json: dict[str, Any] | None) -> ConversationMemorySummary | None:
+    if not context_json or "memory_summary" not in context_json:
+        return None
+    raw = context_json.get("memory_summary")
+    if not isinstance(raw, dict):
+        return None
+    try:
+        return ConversationMemorySummary.model_validate(raw)
+    except Exception:
+        return None
 
 
 async def load_session_context(
@@ -108,6 +136,7 @@ async def load_session_context(
                 )
             except Exception:
                 research_context = None
+    memory_summary = _extract_memory_summary(agent_session.context_json)
     return LoadedSessionContext(
         session_id=agent_session.id,
         prior_promotion=prior_promotion,
@@ -117,6 +146,7 @@ async def load_session_context(
         prior_price_change=prior_price_change,
         pending_price_change_plan=pending_price_change_plan,
         research_context=research_context,
+        memory_summary=memory_summary,
     )
 
 
@@ -163,6 +193,9 @@ async def record_turn(
         next_context["pending_price_change_plan"] = answer.pending_price_change_plan.model_dump(mode="json")
     if answer.research_context is not None:
         next_context["research_context"] = answer.research_context.model_dump(mode="json")
+    existing_memory = (agent_session.context_json or {}).get("memory_summary")
+    if isinstance(existing_memory, dict):
+        next_context["memory_summary"] = existing_memory
     agent_session.context_json = next_context or None
     agent_session.updated_at = datetime.now(UTC)
 
@@ -231,6 +264,93 @@ async def record_turn(
         )
     await session.flush()
     return agent_session.id, task.id
+
+
+async def attach_workflow_to_latest_assistant_message(
+    session: AsyncSession,
+    *,
+    session_id: int,
+    task_id: int,
+    workflow_thread_id: str,
+    workflow_status: Literal["interrupted", "resumed_approved", "resumed_rejected", "cancelled"],
+) -> None:
+    msg = await session.scalar(
+        select(AgentMessage)
+        .where(AgentMessage.session_id == session_id, AgentMessage.role == "assistant")
+        .order_by(AgentMessage.id.desc())
+        .limit(1)
+    )
+    if msg is None or not isinstance(msg.metadata_json, dict):
+        return
+    if msg.metadata_json.get("task_id") != task_id:
+        return
+    updated_meta = dict(msg.metadata_json)
+    raw_answer = updated_meta.get("answer")
+    if isinstance(raw_answer, dict):
+        next_answer = dict(raw_answer)
+        next_answer["workflow_thread_id"] = workflow_thread_id
+        next_answer["workflow_status"] = workflow_status
+        updated_meta["answer"] = next_answer
+    msg.metadata_json = updated_meta
+    await session.flush()
+
+
+async def maybe_compress_session_memory(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    session_id: int,
+    settings: AppSettings | None = None,
+    window_size: int = DEFAULT_SLIDING_WINDOW_MESSAGES,
+    threshold: int = DEFAULT_SUMMARIZE_THRESHOLD_MESSAGES,
+    use_llm: bool = False,
+) -> ConversationMemorySummary | None:
+    """长对话 Sliding Window 增量摘要压缩：严守短读 -> 事务外摘要 -> 短写。"""
+    async with session_factory() as read_session:
+        agent_session = await read_session.scalar(
+            select(AgentSession).where(AgentSession.id == session_id)
+        )
+        if agent_session is None:
+            return None
+        existing_summary = _extract_memory_summary(agent_session.context_json)
+        rows = list(
+            await read_session.scalars(
+                select(AgentMessage)
+                .where(AgentMessage.session_id == session_id)
+                .order_by(AgentMessage.created_at.asc(), AgentMessage.id.asc())
+            )
+        )
+
+    total_messages = len(rows)
+    if total_messages <= threshold or total_messages <= window_size:
+        return existing_summary
+
+    target_summarized_count = total_messages - window_size
+    already_summarized = existing_summary.summarized_message_count if existing_summary else 0
+    if target_summarized_count <= already_summarized:
+        return existing_summary
+
+    overflow_slice = [
+        (msg.role, msg.content) for msg in rows[already_summarized:target_summarized_count]
+    ]
+    new_summary = await build_incremental_memory_summary(
+        existing_summary=existing_summary,
+        overflow_messages=overflow_slice,
+        total_summarized_count=target_summarized_count,
+        window_size=window_size,
+        settings=settings,
+        use_llm=use_llm,
+    )
+
+    async with session_factory.begin() as write_session:
+        locked_session = await write_session.scalar(
+            select(AgentSession).where(AgentSession.id == session_id).with_for_update()
+        )
+        if locked_session is None:
+            return new_summary
+        next_context = dict(locked_session.context_json or {})
+        next_context["memory_summary"] = new_summary.model_dump(mode="json")
+        locked_session.context_json = next_context
+    return new_summary
 
 
 def _extract_session_flags(
@@ -355,6 +475,18 @@ async def list_sessions(
         if isinstance(kind_val, str):
             last_kind_by_session[msg.session_id] = kind_val
 
+    interrupted_rows = (
+        await session.execute(
+            select(AgentApprovalWorkflow.session_id, func.count(AgentApprovalWorkflow.id))
+            .where(
+                AgentApprovalWorkflow.session_id.in_(session_ids),
+                AgentApprovalWorkflow.status == "interrupted",
+            )
+            .group_by(AgentApprovalWorkflow.session_id)
+        )
+    ).all()
+    interrupted_by_session: dict[int, int] = {row[0]: int(row[1]) for row in interrupted_rows}
+
     summaries: list[AgentSessionSummary] = []
     for item in sessions:
         has_pending, awaiting = _extract_session_flags(item.context_json)
@@ -367,6 +499,8 @@ async def list_sessions(
                 last_kind=last_kind_by_session.get(item.id),
                 has_pending_plan=has_pending,
                 awaiting_follow_up=awaiting,
+                interrupted_workflows=interrupted_by_session.get(item.id, 0),
+                memory_summary=_extract_memory_summary(item.context_json),
                 created_at=item.created_at,
                 updated_at=item.updated_at,
             )
@@ -395,6 +529,17 @@ async def get_session_detail(
         )
     )
     has_pending, awaiting = _extract_session_flags(agent_session.context_json)
+    interrupted_count = int(
+        (
+            await session.scalar(
+                select(func.count(AgentApprovalWorkflow.id)).where(
+                    AgentApprovalWorkflow.session_id == agent_session.id,
+                    AgentApprovalWorkflow.status == "interrupted",
+                )
+            )
+        )
+        or 0
+    )
     items = [
         AgentSessionMessageItem(
             id=msg.id,
@@ -411,6 +556,8 @@ async def get_session_detail(
         title=agent_session.title or f"会话 #{agent_session.id}",
         has_pending_plan=has_pending,
         awaiting_follow_up=awaiting,
+        interrupted_workflows=interrupted_count,
+        memory_summary=_extract_memory_summary(agent_session.context_json),
         created_at=agent_session.created_at,
         updated_at=agent_session.updated_at,
         messages=items,
@@ -456,6 +603,17 @@ async def rename_session(
             last_kind = raw_kind
 
     has_pending, awaiting = _extract_session_flags(agent_session.context_json)
+    interrupted_count = int(
+        (
+            await session.scalar(
+                select(func.count(AgentApprovalWorkflow.id)).where(
+                    AgentApprovalWorkflow.session_id == agent_session.id,
+                    AgentApprovalWorkflow.status == "interrupted",
+                )
+            )
+        )
+        or 0
+    )
     return AgentSessionSummary(
         id=agent_session.id,
         shop_id=agent_session.shop_id,
@@ -464,6 +622,8 @@ async def rename_session(
         last_kind=last_kind,
         has_pending_plan=has_pending,
         awaiting_follow_up=awaiting,
+        interrupted_workflows=interrupted_count,
+        memory_summary=_extract_memory_summary(agent_session.context_json),
         created_at=agent_session.created_at,
         updated_at=agent_session.updated_at,
     )
@@ -481,6 +641,22 @@ async def delete_session(
         user_id=user_id,
         shop_id=shop_id,
         session_id=session_id,
+    )
+    wf_threads = list(
+        await session.scalars(
+            select(AgentApprovalWorkflow.thread_id).where(
+                AgentApprovalWorkflow.session_id == agent_session.id
+            )
+        )
+    )
+    thread_ids = [f"shop-{shop_id}-session-{agent_session.id}", *wf_threads]
+    from sqlalchemy import delete
+
+    await session.execute(
+        delete(LangGraphCheckpointWrite).where(LangGraphCheckpointWrite.thread_id.in_(thread_ids))
+    )
+    await session.execute(
+        delete(LangGraphCheckpoint).where(LangGraphCheckpoint.thread_id.in_(thread_ids))
     )
     await session.delete(agent_session)
     await session.flush()

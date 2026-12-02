@@ -54,3 +54,5 @@ class ApprovalDecisionResponse(BaseModel):
     execution_message: str
     job_id: int | None = None
     job_no: str | None = None
+    resumed_session_id: int | None = None
+    resumed_workflow_status: str | None = None

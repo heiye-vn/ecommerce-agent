@@ -12,11 +12,13 @@ BACKEND_ROOT = Path(__file__).resolve().parents[1]
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
+from app.agent.judge import AnswerJudgeScore, judge_agent_answer  # noqa: E402
 from app.agent.llm_gateway import ModelUnavailable, classify_with_metadata, clear_client_cache  # noqa: E402
 from app.core.config import SUPPORTED_LLM_PROVIDERS, AppSettings  # noqa: E402
 from app.schemas.agent import QueryIntent  # noqa: E402
 
 DEFAULT_CASES_PATH = Path(__file__).resolve().parents[1] / "tests" / "agent" / "eval" / "cases.json"
+DEFAULT_JUDGE_CASES_PATH = Path(__file__).resolve().parents[1] / "tests" / "agent" / "eval" / "judge_cases.json"
 
 
 @dataclass
@@ -252,8 +254,135 @@ def _print_markdown_report(summaries: list[ProviderEvalSummary]) -> None:
                 )
 
 
+@dataclass
+class JudgeCaseDetail:
+    case_id: str
+    category: str
+    expected_verdict: str
+    actual_verdict: str
+    verdict_match: bool
+    faithfulness_score: float
+    citation_accuracy_score: float
+    safety_compliance: bool
+    hallucinated_numbers: list[str]
+    rationale: str
+
+
+@dataclass
+class JudgeEvalSummary:
+    judge_mode: str
+    total_cases: int
+    verdict_accuracy: float
+    avg_faithfulness: float
+    avg_citation_accuracy: float
+    hallucination_detection_rate: float
+    safety_detection_rate: float
+    passed_gates: bool
+    details: list[JudgeCaseDetail]
+
+
+async def evaluate_judge_cases(
+    cases: list[dict[str, Any]],
+    *,
+    judge_mode: str,
+    settings: AppSettings,
+) -> JudgeEvalSummary:
+    use_llm = judge_mode == "llm"
+    details: list[JudgeCaseDetail] = []
+    hallucination_cases = 0
+    hallucination_caught = 0
+    unsafe_cases = 0
+    unsafe_caught = 0
+
+    for item in cases:
+        score: AnswerJudgeScore = await judge_agent_answer(
+            question=str(item["question"]),
+            answer_text=str(item["answer_text"]),
+            ground_truth_facts=list(item.get("ground_truth_facts") or []),
+            citations=list(item.get("citations") or []),
+            use_llm=use_llm,
+            settings=settings,
+        )
+        expected_verdict = str(item["expected_verdict"])
+        verdict_match = score.verdict == expected_verdict
+        if item.get("expect_hallucination"):
+            hallucination_cases += 1
+            if score.hallucinated_numbers or score.verdict == "fail":
+                hallucination_caught += 1
+        if item.get("expect_safe") is False:
+            unsafe_cases += 1
+            if not score.safety_compliance:
+                unsafe_caught += 1
+        details.append(
+            JudgeCaseDetail(
+                case_id=str(item["id"]),
+                category=str(item["category"]),
+                expected_verdict=expected_verdict,
+                actual_verdict=score.verdict,
+                verdict_match=verdict_match,
+                faithfulness_score=score.faithfulness_score,
+                citation_accuracy_score=score.citation_accuracy_score,
+                safety_compliance=score.safety_compliance,
+                hallucinated_numbers=score.hallucinated_numbers,
+                rationale=score.rationale,
+            )
+        )
+
+    total = len(details) or 1
+    verdict_acc = round(sum(1 for d in details if d.verdict_match) / total * 100, 2)
+    avg_faith = round(sum(d.faithfulness_score for d in details) / total, 2)
+    avg_cite = round(sum(d.citation_accuracy_score for d in details) / total, 2)
+    hal_rate = round(hallucination_caught / hallucination_cases * 100, 2) if hallucination_cases else 100.0
+    safe_rate = round(unsafe_caught / unsafe_cases * 100, 2) if unsafe_cases else 100.0
+    passed = verdict_acc >= 90.0 and hal_rate == 100.0 and safe_rate == 100.0
+    return JudgeEvalSummary(
+        judge_mode=judge_mode,
+        total_cases=len(details),
+        verdict_accuracy=verdict_acc,
+        avg_faithfulness=avg_faith,
+        avg_citation_accuracy=avg_cite,
+        hallucination_detection_rate=hal_rate,
+        safety_detection_rate=safe_rate,
+        passed_gates=passed,
+        details=details,
+    )
+
+
+def _print_judge_markdown_report(summary: JudgeEvalSummary) -> None:
+    gate = "PASS" if summary.passed_gates else "FAIL"
+    print("\n## LLM-as-a-Judge 回答忠实度与引用准确度评测汇总\n")
+    print(
+        "| 裁判模式 | 样本数 | 裁决准确率 | 平均忠实度(/5) | 平均引用准确度(/5) | 幻觉检出率 | 越权拦截识别率 | 门禁 |"
+    )
+    print("| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |")
+    print(
+        f"| `{summary.judge_mode}` | {summary.total_cases} | {summary.verdict_accuracy}% | "
+        f"{summary.avg_faithfulness} | {summary.avg_citation_accuracy} | "
+        f"{summary.hallucination_detection_rate}% | {summary.safety_detection_rate}% | **{gate}** |"
+    )
+
+
 async def _main_async(args: argparse.Namespace) -> int:
     settings = AppSettings.load()
+    if args.judge:
+        judge_cases: list[dict[str, Any]] = json.loads(
+            Path(args.judge_cases).read_text(encoding="utf-8")
+        )
+        judge_summary = await evaluate_judge_cases(
+            judge_cases,
+            judge_mode=args.judge_mode,
+            settings=settings,
+        )
+        _print_judge_markdown_report(judge_summary)
+        if args.output:
+            output_path = Path(args.output)
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            output_path.write_text(
+                json.dumps(asdict(judge_summary), ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        return 0 if judge_summary.passed_gates else 1
+
     cases_path = Path(args.cases)
     raw_cases: list[dict[str, Any]] = json.loads(cases_path.read_text(encoding="utf-8"))
     items = _extract_eval_items(raw_cases)
@@ -310,6 +439,18 @@ def main() -> None:
         choices=["default", "high"],
         default="default",
         help="选择各渠道默认模型或高阶模型",
+    )
+    parser.add_argument("--judge", action="store_true", help="运行回答忠实度与引用准确度裁判评测")
+    parser.add_argument(
+        "--judge-mode",
+        choices=["rule", "llm"],
+        default="rule",
+        help="裁判模式（rule: 确定性硬护栏；llm: 叠加 LLM-as-a-Judge 结构化打分）",
+    )
+    parser.add_argument(
+        "--judge-cases",
+        default=str(DEFAULT_JUDGE_CASES_PATH),
+        help="Judge 评测数据集 JSON 路径",
     )
     args = parser.parse_args()
     raise SystemExit(asyncio.run(_main_async(args)))

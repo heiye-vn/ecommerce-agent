@@ -1,0 +1,86 @@
+[
+  {
+    "id": "RAG-01",
+    "query": "审批通过之后如果 SKU 的售价变了，还能按原方案排期吗？",
+    "actor_roles": ["operator"],
+    "expected_targets": [{ "doc_no": "DOC-001", "section_contains": "§4.3" }],
+    "forbidden_doc_nos": []
+  },
+  {
+    "id": "RAG-02",
+    "query": "促销价格如果低于商品成本价，系统预览阶段有什么合规提示？",
+    "actor_roles": ["operator"],
+    "expected_targets": [{ "doc_no": "DOC-001", "section_contains": "§1.1" }],
+    "forbidden_doc_nos": []
+  },
+  {
+    "id": "RAG-03",
+    "query": "发起单品折扣活动需要满足 100 件可售库存门槛和排期冲突复核吗？",
+    "actor_roles": ["operator"],
+    "expected_targets": [{ "doc_no": "DOC-001", "section_contains": "§4.3" }],
+    "forbidden_doc_nos": []
+  },
+  {
+    "id": "RAG-04",
+    "query": "同一个账号可以自己批准自己发起的促销或调价审批吗？",
+    "actor_roles": ["operator"],
+    "expected_targets": [{ "doc_no": "DOC-002", "section_contains": "§1.1" }],
+    "forbidden_doc_nos": []
+  },
+  {
+    "id": "RAG-05",
+    "query": "高风险运营操作能否跨店铺或跨组织审批？",
+    "actor_roles": ["approver"],
+    "expected_targets": [{ "doc_no": "DOC-002", "section_contains": "§1.1" }],
+    "forbidden_doc_nos": ["DOC-001"]
+  },
+  {
+    "id": "RAG-06",
+    "query": "促销申请被审批员驳回或者撤回后，应该如何修订版本重新提交？",
+    "actor_roles": ["operator"],
+    "expected_targets": [{ "doc_no": "DOC-002", "section_contains": "§2.2" }],
+    "forbidden_doc_nos": []
+  },
+  {
+    "id": "RAG-07",
+    "query": "异步投递进死信队列后管理员如何幂等重试？",
+    "actor_roles": ["admin"],
+    "expected_targets": [{ "doc_no": "DOC-002", "section_contains": "§2.2" }],
+    "forbidden_doc_nos": []
+  },
+  {
+    "id": "RAG-08",
+    "query": "已支付订单退款金额上限怎么计算，会不会包含在途退款？",
+    "actor_roles": ["operator"],
+    "expected_targets": [{ "doc_no": "DOC-003", "section_contains": "§1" }],
+    "forbidden_doc_nos": []
+  },
+  {
+    "id": "RAG-09",
+    "query": "异常订单还有一笔待审批退款时可以再发起一笔退款吗？",
+    "actor_roles": ["operator"],
+    "expected_targets": [{ "doc_no": "DOC-003", "section_contains": "§3" }],
+    "forbidden_doc_nos": []
+  },
+  {
+    "id": "RAG-10",
+    "query": "退款执行失败后如何确认可恢复并与剩余可退余额二次核验？",
+    "actor_roles": ["approver"],
+    "expected_targets": [{ "doc_no": "DOC-003", "section_contains": "§3" }],
+    "forbidden_doc_nos": ["DOC-001"]
+  },
+  {
+    "id": "RAG-11",
+    "query": "售价变化或低毛利促销规则里的排期复核怎么处理？",
+    "actor_roles": ["approver"],
+    "expected_targets": [],
+    "forbidden_doc_nos": ["DOC-001", "DOC-004", "DOC-005"]
+  },
+  {
+    "id": "RAG-12",
+    "query": "低库存预警阈值低于20件以及换季商品资料成本价审核规则是什么？",
+    "actor_roles": ["approver"],
+    "expected_targets": [],
+    "forbidden_doc_nos": ["DOC-001", "DOC-004", "DOC-005"]
+  }
+]

@@ -1,4 +1,12 @@
-from app.models.agent import AgentMessage, AgentSession, AgentTask, AgentToolCall
+from app.models.agent import (
+    AgentApprovalWorkflow,
+    AgentMessage,
+    AgentSession,
+    AgentTask,
+    AgentToolCall,
+    LangGraphCheckpoint,
+    LangGraphCheckpointWrite,
+)
 from app.models.auth import AuthSession
 from app.models.base import Base
 from app.models.catalog import Inventory, InventoryMovement, Order, OrderItem, PriceHistory, Product, Sku
@@ -11,6 +19,7 @@ from app.models.reliability import AuditLog, Job, Notification, OperationRequest
 from app.models.sandbox import SandboxFaultRule, SandboxRuntimeState
 
 __all__ = [
+    "AgentApprovalWorkflow",
     "AgentMessage",
     "AgentSession",
     "AgentTask",
@@ -24,6 +33,8 @@ __all__ = [
     "Job",
     "KnowledgeChunk",
     "KnowledgeDocument",
+    "LangGraphCheckpoint",
+    "LangGraphCheckpointWrite",
     "Membership",
     "Notification",
     "OperationRequest",

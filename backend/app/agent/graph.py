@@ -3,6 +3,7 @@ import re
 from datetime import date
 from typing import Any, NotRequired, TypedDict
 
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -10,15 +11,18 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.agent.llm_gateway import classify as _gateway_classify
 from app.agent.llm_gateway import classify_with_metadata
 from app.agent.llm_gateway import synthesize_knowledge_answer as _gateway_synthesize_knowledge_answer
+from app.agent.mcp_bridge import (
+    query_order_via_transport,
+    query_sales_via_transport,
+    search_knowledge_via_transport,
+)
 from app.agent.research import DeltaCallback, StepCallback, run_readonly_research
+from app.agent.supervisor import detect_supervisor_domains, run_supervisor_orchestration
 from app.agent.tools import (
     ToolCallRecord,
     preview_price_change_tool,
     preview_promotion_tool,
     preview_refund_tool,
-    query_order_tool,
-    query_sales_tool,
-    search_knowledge_tool,
     submit_price_change_approval_tool,
     submit_promotion_approval_tool,
     submit_refund_approval_tool,
@@ -614,11 +618,12 @@ async def _handle_order_query(
             }
         target_order_no = mentioned
     exception_only = intent.exception_only or ("异常" in message or "复核" in message)
-    answer, record = await query_order_tool(
+    answer, record = await query_order_via_transport(
         ctx["session_factory"],
         shop_id=ctx["shop_id"],
         order_no=target_order_no,
         exception_only=exception_only,
+        settings=ctx.get("settings"),
     )
     answer.tool_calls = 1
     return {
@@ -668,12 +673,35 @@ async def respond(state: QueryState, runtime: Runtime[QueryContext]) -> dict[str
     if intent.kind == "confirm_plan":
         return await _handle_confirm_plan(state, ctx)
 
+    if intent.kind in {"analytics_research", "order_query", "knowledge_qa"}:
+        supervisor_domains = detect_supervisor_domains(state["message"])
+        if len(supervisor_domains) >= 2:
+            answer, records = await run_supervisor_orchestration(
+                state["message"],
+                organization_id=ctx["organization_id"],
+                shop_id=ctx["shop_id"],
+                shop_name=ctx["shop_name"],
+                business_day=ctx["business_day"],
+                timezone_name=ctx["timezone_name"],
+                actor_roles=ctx.get("actor_roles", [Role.OPERATOR]),
+                session_factory=ctx["session_factory"],
+                settings=ctx.get("settings"),
+                use_llm_synthesizer=(classify is _gateway_classify),
+                on_step=ctx.get("on_step"),
+                on_delta=ctx.get("on_delta"),
+            )
+            return {
+                "task_type": "supervisor_research",
+                "tool_records": records,
+                "answer": answer,
+            }
+
     if intent.kind == "knowledge_qa":
         await _emit_step(
             ctx,
             {"step": "tool_call", "tool_name": "search_knowledge", "title": "检索运营规则知识库", "status": "running"},
         )
-        qa_result, record = await search_knowledge_tool(
+        qa_result, record = await search_knowledge_via_transport(
             ctx["session_factory"],
             organization_id=ctx["organization_id"],
             shop_id=ctx["shop_id"],
@@ -908,12 +936,13 @@ async def respond(state: QueryState, runtime: Runtime[QueryContext]) -> dict[str
             "answer": answer,
         }
 
-    sales, record = await query_sales_tool(
+    sales, record = await query_sales_via_transport(
         ctx["session_factory"],
         shop_id=ctx["shop_id"],
         sku_code=sku_code,
         as_of=ctx["business_day"],
         timezone_name=ctx["timezone_name"],
+        settings=ctx.get("settings"),
     )
     if sales is None:
         return {
@@ -974,4 +1003,10 @@ builder.add_edge("follow_up_refund", END)
 builder.add_edge("follow_up_price_change", END)
 builder.add_edge("recognize", "respond")
 builder.add_edge("respond", END)
-query_graph = builder.compile()
+
+
+def compile_query_graph(checkpointer: BaseCheckpointSaver[Any] | None = None) -> Any:
+    return builder.compile(checkpointer=checkpointer)
+
+
+query_graph = compile_query_graph()

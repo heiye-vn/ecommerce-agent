@@ -14,6 +14,14 @@ DEFAULT_DASHSCOPE_RERANK_URL = "https://dashscope.aliyuncs.com/api/v1/services/r
 SUPPORTED_LLM_PROVIDERS = ("dashscope", "openai_relay")
 StructuredOutputMode = Literal["function_calling", "json_schema"]
 AsyncExecutionMode = Literal["outbox", "inline"]
+AgentToolTransport = Literal["local", "mcp"]
+
+
+def _normalize_agent_tool_transport(value: str | None) -> AgentToolTransport:
+    normalized = (value or "local").strip().lower()
+    if normalized == "mcp":
+        return "mcp"
+    return "local"
 
 
 def _normalize_async_mode(value: str | None) -> AsyncExecutionMode:
@@ -64,6 +72,9 @@ class AppSettings:
     sandbox_mode: bool = True
     otel_exporter_otlp_endpoint: str | None = None
     langsmith_tracing: bool = False
+    agent_tool_transport: AgentToolTransport = "local"
+    mcp_server_url: str = "http://127.0.0.1:7620/mcp"
+    mcp_auth_token: str | None = None
 
     @classmethod
     def load(cls) -> "AppSettings":
@@ -111,6 +122,8 @@ class AppSettings:
         raw_langsmith = (get("LANGSMITH_TRACING") or "false").strip().lower()
         langsmith_tracing = raw_langsmith in {"true", "1", "yes", "on"}
         otel_endpoint = (get("OTEL_EXPORTER_OTLP_ENDPOINT") or "").strip() or None
+        mcp_server_url = (get("MCP_SERVER_URL") or "http://127.0.0.1:7620/mcp").strip()
+        mcp_auth_token = (get("MCP_AUTH_TOKEN") or "").strip() or None
 
         return cls(
             database_url=get("DATABASE_URL"),
@@ -131,6 +144,9 @@ class AppSettings:
             sandbox_mode=sandbox_mode,
             otel_exporter_otlp_endpoint=otel_endpoint,
             langsmith_tracing=langsmith_tracing,
+            agent_tool_transport=_normalize_agent_tool_transport(get("AGENT_TOOL_TRANSPORT")),
+            mcp_server_url=mcp_server_url,
+            mcp_auth_token=mcp_auth_token,
         )
 
     def require_database_url(self) -> str:

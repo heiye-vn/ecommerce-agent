@@ -13,18 +13,18 @@ from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.agent.llm_gateway import extract_chunk_text, get_chat_client
-from app.agent.tools import (
-    ToolCallRecord,
-    get_analytics_overview_tool,
-    get_catalog_health_tool,
-    get_daily_report_tool,
-    get_inventory_turnover_tool,
-    get_promotion_review_tool,
-    list_promotions_tool,
-    query_catalog_tool,
-    query_order_tool,
-    query_sales_tool,
+from app.agent.mcp_bridge import (
+    get_analytics_overview_via_transport,
+    get_catalog_health_via_transport,
+    get_daily_report_via_transport,
+    get_inventory_turnover_via_transport,
+    get_promotion_review_via_transport,
+    list_promotions_via_transport,
+    query_catalog_via_transport,
+    query_order_via_transport,
+    query_sales_via_transport,
 )
+from app.agent.tools import ToolCallRecord
 from app.core.config import AppSettings
 from app.schemas.agent import (
     SKU_PATTERN,
@@ -145,12 +145,14 @@ class _ResearchToolbox:
         business_day: date,
         timezone_name: str,
         on_step: StepCallback | None,
+        settings: AppSettings | None = None,
     ) -> None:
         self.session_factory = session_factory
         self.shop_id = shop_id
         self.business_day = business_day
         self.timezone_name = timezone_name
         self.on_step = on_step
+        self.settings = settings
         self.records: list[ToolCallRecord] = []
         self.overview: AnalyticsOverviewResponse | None = None
         self.daily_report: DailyReportResponse | None = None
@@ -168,8 +170,12 @@ class _ResearchToolbox:
             self.on_step,
             {"step": "tool_call", "tool_name": "get_analytics_overview", "title": label, "status": "running"},
         )
-        res, record = await get_analytics_overview_tool(
-            self.session_factory, shop_id=self.shop_id, as_of=self.business_day, days=days
+        res, record = await get_analytics_overview_via_transport(
+            self.session_factory,
+            shop_id=self.shop_id,
+            as_of=self.business_day,
+            days=days,
+            settings=self.settings,
         )
         self.records.append(record)
         self.overview = res
@@ -192,8 +198,11 @@ class _ResearchToolbox:
             self.on_step,
             {"step": "tool_call", "tool_name": "get_daily_report", "title": label, "status": "running"},
         )
-        res, record = await get_daily_report_tool(
-            self.session_factory, shop_id=self.shop_id, report_date=target_date
+        res, record = await get_daily_report_via_transport(
+            self.session_factory,
+            shop_id=self.shop_id,
+            report_date=target_date,
+            settings=self.settings,
         )
         self.records.append(record)
         self.daily_report = res
@@ -215,8 +224,12 @@ class _ResearchToolbox:
             self.on_step,
             {"step": "tool_call", "tool_name": "get_inventory_turnover", "title": label, "status": "running"},
         )
-        res, record = await get_inventory_turnover_tool(
-            self.session_factory, shop_id=self.shop_id, as_of=self.business_day, days=days
+        res, record = await get_inventory_turnover_via_transport(
+            self.session_factory,
+            shop_id=self.shop_id,
+            as_of=self.business_day,
+            days=days,
+            settings=self.settings,
         )
         self.records.append(record)
         self.turnover = res
@@ -238,12 +251,13 @@ class _ResearchToolbox:
             self.on_step,
             {"step": "tool_call", "tool_name": "get_catalog_health", "title": label, "status": "running"},
         )
-        res, record = await get_catalog_health_tool(
+        res, record = await get_catalog_health_via_transport(
             self.session_factory,
             shop_id=self.shop_id,
             as_of=self.business_day,
             days=days,
             safety_days=safety_days,
+            settings=self.settings,
         )
         self.records.append(record)
         self.catalog_health = res
@@ -265,7 +279,9 @@ class _ResearchToolbox:
             self.on_step,
             {"step": "tool_call", "tool_name": "list_promotions", "title": label, "status": "running"},
         )
-        res, record = await list_promotions_tool(self.session_factory, shop_id=self.shop_id)
+        res, record = await list_promotions_via_transport(
+            self.session_factory, shop_id=self.shop_id, settings=self.settings
+        )
         self.records.append(record)
         self.promotions = res
         await _notify_step(
@@ -297,8 +313,11 @@ class _ResearchToolbox:
             self.on_step,
             {"step": "tool_call", "tool_name": "get_promotion_review", "title": label, "status": "running"},
         )
-        res, record = await get_promotion_review_tool(
-            self.session_factory, shop_id=self.shop_id, promotion_id=promotion_id
+        res, record = await get_promotion_review_via_transport(
+            self.session_factory,
+            shop_id=self.shop_id,
+            promotion_id=promotion_id,
+            settings=self.settings,
         )
         self.records.append(record)
         self.promotion_review = res
@@ -322,11 +341,12 @@ class _ResearchToolbox:
             self.on_step,
             {"step": "tool_call", "tool_name": "query_catalog", "title": label, "status": "running"},
         )
-        res, record = await query_catalog_tool(
+        res, record = await query_catalog_via_transport(
             self.session_factory,
             shop_id=self.shop_id,
             keyword=keyword,
             low_stock_only=low_stock_only,
+            settings=self.settings,
         )
         self.records.append(record)
         self.catalog_items = res
@@ -348,12 +368,13 @@ class _ResearchToolbox:
             self.on_step,
             {"step": "tool_call", "tool_name": "query_sales", "title": label, "status": "running"},
         )
-        res, record = await query_sales_tool(
+        res, record = await query_sales_via_transport(
             self.session_factory,
             shop_id=self.shop_id,
             sku_code=sku_code.strip().upper(),
             as_of=self.business_day,
             timezone_name=self.timezone_name,
+            settings=self.settings,
         )
         self.records.append(record)
         if res is not None:
@@ -378,11 +399,12 @@ class _ResearchToolbox:
             self.on_step,
             {"step": "tool_call", "tool_name": "query_order", "title": label, "status": "running"},
         )
-        ans, record = await query_order_tool(
+        ans, record = await query_order_via_transport(
             self.session_factory,
             shop_id=self.shop_id,
             order_no=order_no,
             exception_only=exception_only,
+            settings=self.settings,
         )
         self.records.append(record)
         self.order_notes.append(ans.message)
@@ -931,6 +953,7 @@ async def run_readonly_research(
         business_day=business_day,
         timezone_name=timezone_name,
         on_step=on_step,
+        settings=settings,
     )
     summary_override: str | None = None
     if use_llm_planner:

@@ -1,7 +1,7 @@
 import re
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -204,6 +204,8 @@ class AnalyticsResearchReport(BaseModel):
     suggestions: list[str] = Field(default_factory=list)
     methodology: str
     data_window: str | None = None
+    orchestration_mode: Literal["single", "supervisor"] = "single"
+    delegated_agents: list[str] = Field(default_factory=list)
     tools_used: list[str] = Field(default_factory=list)
     tool_traces: list[ResearchToolTraceItem] = Field(default_factory=list)
     action_hints: list[ResearchActionHint] = Field(default_factory=list)
@@ -247,6 +249,30 @@ class QueryIntent(BaseModel):
     price_change_reason: str | None = None
 
 
+class ApprovalResolutionSummary(BaseModel):
+    approval_id: int
+    approval_no: str
+    resource_type: str
+    resource_no: str
+    decision: Literal["approved", "rejected"]
+    approver_name: str
+    decision_comment: str | None = None
+    execution_status: str | None = None
+    execution_message: str
+    job_no: str | None = None
+    thread_id: str
+    resumed_at: datetime
+
+
+class ConversationMemorySummary(BaseModel):
+    summary_text: str
+    summarized_message_count: int = 0
+    window_size: int = 6
+    key_entities: list[str] = Field(default_factory=list)
+    estimated_tokens_saved: int = 0
+    updated_at: datetime
+
+
 class AgentAnswer(BaseModel):
     kind: Literal[
         "sales",
@@ -268,6 +294,7 @@ class AgentAnswer(BaseModel):
         "refund_blocked",
         "refund_submitted",
         "knowledge_qa",
+        "approval_resumed",
     ]
     message: str
     session_id: int | None = None
@@ -290,6 +317,10 @@ class AgentAnswer(BaseModel):
     refund_submission: RefundSubmitResponse | None = None
     knowledge: KnowledgeQaResult | None = None
     research_context: ResearchContext | None = None
+    approval_resolution: ApprovalResolutionSummary | None = None
+    workflow_thread_id: str | None = None
+    workflow_status: Literal["interrupted", "resumed_approved", "resumed_rejected", "cancelled"] | None = None
+    memory_summary: ConversationMemorySummary | None = None
 
 
 class AgentSessionSummary(BaseModel):
@@ -300,6 +331,8 @@ class AgentSessionSummary(BaseModel):
     last_kind: str | None = None
     has_pending_plan: bool = False
     awaiting_follow_up: Literal["promotion", "refund", "price_change"] | None = None
+    interrupted_workflows: int = 0
+    memory_summary: ConversationMemorySummary | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -318,9 +351,45 @@ class AgentSessionDetail(BaseModel):
     title: str
     has_pending_plan: bool = False
     awaiting_follow_up: Literal["promotion", "refund", "price_change"] | None = None
+    interrupted_workflows: int = 0
+    memory_summary: ConversationMemorySummary | None = None
     created_at: datetime
     updated_at: datetime
     messages: list[AgentSessionMessageItem] = Field(default_factory=list)
+
+
+class CheckpointStepItem(BaseModel):
+    checkpoint_id: str
+    parent_checkpoint_id: str | None = None
+    step: int | None = None
+    source: str | None = None
+    next_nodes: list[str] = Field(default_factory=list)
+    writes_keys: list[str] = Field(default_factory=list)
+    interrupted: bool = False
+    state_preview: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime
+
+
+class ApprovalWorkflowTrace(BaseModel):
+    approval_id: int
+    approval_no: str
+    resource_type: str
+    thread_id: str
+    status: Literal["interrupted", "resumed_approved", "resumed_rejected", "cancelled"]
+    interrupt_payload: dict[str, Any] | None = None
+    resume_payload: dict[str, Any] | None = None
+    resumed_message_id: int | None = None
+    created_at: datetime
+    resumed_at: datetime | None = None
+    history: list[CheckpointStepItem] = Field(default_factory=list)
+
+
+class AgentSessionCheckpointsResponse(BaseModel):
+    session_id: int
+    shop_id: int
+    main_thread_id: str
+    main_history: list[CheckpointStepItem] = Field(default_factory=list)
+    approval_workflows: list[ApprovalWorkflowTrace] = Field(default_factory=list)
 
 
 class AgentSessionRenameRequest(BaseModel):

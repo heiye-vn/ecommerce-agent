@@ -1,5 +1,6 @@
 import logging
 from dataclasses import dataclass
+from typing import Literal
 
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -9,6 +10,8 @@ from app.agent.rag.embeddings import EmbeddingClient, EmbeddingUnavailableError
 from app.agent.rag.rerank import RerankClient
 from app.models.knowledge import KnowledgeChunk, KnowledgeDocument
 from app.models.org import Role
+
+RetrievalMode = Literal["vector_only", "lexical_only", "rrf", "rrf_rerank"]
 
 logger = logging.getLogger(__name__)
 
@@ -102,6 +105,7 @@ async def hybrid_retrieve(
     top_n: int = 4,
     rrf_limit: int = 8,
     branch_limit: int = 12,
+    mode: RetrievalMode = "rrf_rerank",
 ) -> HybridSearchOutcome:
     """
     严格先按租户、店铺、当前有效已索引版本及角色过滤候选文档，
@@ -141,7 +145,11 @@ async def hybrid_retrieve(
 
     vector_rows: list[KnowledgeChunk] = []
     vector_degraded = False
-    if embedding_client is not None and vector_doc_ids:
+    use_vector = mode in {"vector_only", "rrf", "rrf_rerank"}
+    use_lexical = mode in {"lexical_only", "rrf", "rrf_rerank"}
+    use_rerank = mode == "rrf_rerank"
+
+    if use_vector and embedding_client is not None and vector_doc_ids:
         try:
             query_vec = await embedding_client.embed_query(query)
             if len(query_vec) == embedding_dim:
@@ -164,12 +172,12 @@ async def hybrid_retrieve(
         except EmbeddingUnavailableError as exc:
             vector_degraded = True
             logger.warning("Knowledge query embedding degraded to lexical search: %s", exc)
-    elif vector_doc_ids:
+    elif use_vector and vector_doc_ids:
         vector_degraded = True
 
     lexical_rows: list[KnowledgeChunk] = []
-    tsquery_expr = build_lexical_tsquery_expression(query)
-    if tsquery_expr:
+    tsquery_expr = build_lexical_tsquery_expression(query) if use_lexical else None
+    if use_lexical and tsquery_expr:
         ts_query = func.to_tsquery("simple", tsquery_expr)
         rank_expr = func.ts_rank_cd(KnowledgeChunk.tsv_content, ts_query)
         lexical_rows = list(
@@ -222,7 +230,7 @@ async def hybrid_retrieve(
     rerank_model_used: str | None = None
     rerank_scores: dict[int, float | None] = {cid: None for cid in ordered_ids}
 
-    if rerank_client is not None:
+    if use_rerank and rerank_client is not None:
         doc_texts = [
             f"{authorized_docs[c.document_id].title} | {c.section_title} ({c.page_label})\n{c.content}"
             for c in rrf_chunks
