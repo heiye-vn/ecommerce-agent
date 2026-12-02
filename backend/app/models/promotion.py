@@ -31,7 +31,7 @@ class Promotion(Base):
         CheckConstraint("minimum_qty >= 0", name="ck_promotions_minimum_qty"),
         CheckConstraint("ends_at > starts_at", name="ck_promotions_window"),
         CheckConstraint(
-            "status IN ('pending_approval', 'approved', 'scheduled', 'active', "
+            "status IN ('draft', 'pending_approval', 'approved', 'scheduled', 'active', "
             "'completed', 'rejected', 'cancelled', 'failed')",
             name="ck_promotions_status",
         ),

@@ -25,6 +25,9 @@ class OrgMemberItem(BaseModel):
     capabilities: list[str]
     data_boundary: str
     forbidden_actions: list[str]
+    last_audit_id: int | None = None
+    last_change_before: str | None = None
+    last_change_after: str | None = None
 
 
 class OrgMemberListResponse(BaseModel):
@@ -35,6 +38,7 @@ class OrgMemberListResponse(BaseModel):
 
 class OrgShopOverviewItem(BaseModel):
     id: int
+    shop_code: str = ""
     name: str
     platform: str
     timezone: str
@@ -45,7 +49,9 @@ class OrgShopOverviewItem(BaseModel):
 
 class OrgShopListResponse(BaseModel):
     organization_id: int
+    organization_code: str = ""
     organization_name: str
+    organization_status: str = "active"
     items: list[OrgShopOverviewItem]
 
 

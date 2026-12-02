@@ -14,6 +14,8 @@ from app.schemas.promotions import (
     PromotionCreateRequest,
     PromotionDetail,
     PromotionItemInfo,
+    PromotionPreviewCheckRequest,
+    PromotionPreviewCheckResponse,
     PromotionReviseRequest,
     PromotionStatus,
     PromotionSubmitResponse,
@@ -29,6 +31,7 @@ ACTIVE_CONFLICT_STATUSES = ("scheduled", "active")
 REVISABLE_STATUSES = frozenset({"rejected", "cancelled", "failed"})
 
 ALLOWED_PROMOTION_TRANSITIONS: dict[str, frozenset[str]] = {
+    "draft": frozenset({"pending_approval", "cancelled"}),
     "pending_approval": frozenset({"approved", "rejected", "cancelled"}),
     "approved": frozenset({"scheduled", "failed"}),
     "scheduled": frozenset({"active", "completed", "cancelled"}),
@@ -212,6 +215,381 @@ def _validate_sku_eligibility(
             f"可售库存 {facts.available_qty} 件，低于 {minimum_qty} 件门槛。",
             detail=f"Available inventory {facts.available_qty} below threshold {minimum_qty}",
         )
+
+
+async def _create_promotion_approval_and_audit(
+    session: AsyncSession,
+    *,
+    organization_id: int,
+    shop_id: int,
+    shop_name: str,
+    timezone_name: str,
+    actor_id: int,
+    business_day: date,
+    promotion: Promotion,
+    facts: Any,
+    sku_code: str,
+    discount: Decimal,
+    discount_rate: Decimal,
+    promotion_price: Decimal,
+    below_cost: bool,
+    risk_warnings: list[str],
+    duration_days: int,
+    idempotency_key: str | None = None,
+    before_json: dict[str, Any] | None = None,
+) -> PromotionSubmitResponse:
+    sales = await sku_sales(session, shop_id, sku_code, business_day, timezone_name=timezone_name)
+    approval_no = await next_approval_no(session, shop_id, business_day)
+    snapshot: dict[str, Any] = {
+        "promotion_id": promotion.id,
+        "promotion_no": promotion.promotion_no,
+        "promotion_name": promotion.name,
+        "version": promotion.version,
+        "shop_id": shop_id,
+        "shop_name": shop_name,
+        "timezone": timezone_name,
+        "sku_id": facts.sku_id,
+        "sku_code": sku_code,
+        "product_name": facts.product_name,
+        "original_price": str(facts.current_price),
+        "cost_price": str(facts.cost),
+        "discount": str(discount.normalize()),
+        "discount_rate": str(discount_rate),
+        "promotion_price": str(promotion_price),
+        "below_cost": below_cost,
+        "risk_warnings": risk_warnings,
+        "starts_at": promotion.starts_at.isoformat(),
+        "ends_at": promotion.ends_at.isoformat(),
+        "duration_days": duration_days,
+        "minimum_qty": promotion.minimum_qty,
+        "available_qty_snapshot": facts.available_qty,
+        "sales_7d": sales.model_dump(mode="json") if sales else None,
+        "conflict_check": "clear",
+    }
+    approval = Approval(
+        organization_id=organization_id,
+        shop_id=shop_id,
+        approval_no=approval_no,
+        action_type="promotion_publish",
+        resource_type="promotion",
+        resource_id=promotion.id,
+        resource_version=promotion.version,
+        payload_snapshot=snapshot,
+        status="pending",
+        requester_id=actor_id,
+    )
+    session.add(approval)
+    await session.flush()
+
+    await write_audit_log(
+        session,
+        organization_id=organization_id,
+        shop_id=shop_id,
+        actor_id=actor_id,
+        action="promotion.submitted",
+        resource_type="promotion",
+        resource_id=promotion.id,
+        before_json=before_json,
+        after_json={
+            "promotion_no": promotion.promotion_no,
+            "version": promotion.version,
+            "status": "pending_approval",
+            "approval_no": approval_no,
+            "promotion_price": str(promotion_price),
+            "starts_at": promotion.starts_at.isoformat(),
+            "ends_at": promotion.ends_at.isoformat(),
+        },
+        metadata_json={"approval_id": approval.id, "idempotency_key": idempotency_key},
+    )
+    await notify_shop_roles(
+        session,
+        organization_id=organization_id,
+        shop_id=shop_id,
+        roles=(Role.APPROVER,),
+        category="approval",
+        title=f"待审批促销：{promotion.name}",
+        content=(
+            f"{promotion.promotion_no}（V{promotion.version} · {sku_code} · 活动价 ¥{promotion_price}）"
+            "已提交审批，请审阅快照。"
+        ),
+        resource_type="approval",
+        resource_id=approval.id,
+        exclude_user_id=actor_id,
+    )
+    return PromotionSubmitResponse(
+        promotion_id=promotion.id,
+        promotion_no=promotion.promotion_no,
+        name=promotion.name,
+        version=promotion.version,
+        status="pending_approval",
+        approval_id=approval.id,
+        approval_no=approval_no,
+        approval_status="pending",
+        sku_code=sku_code,
+        original_price=facts.current_price,
+        cost_price=facts.cost,
+        promotion_price=promotion_price,
+        below_cost=below_cost,
+        risk_warnings=risk_warnings,
+        starts_at=promotion.starts_at,
+        ends_at=promotion.ends_at,
+        timezone=timezone_name,
+        replayed=False,
+    )
+
+
+async def preview_check_promotion(
+    session: AsyncSession,
+    *,
+    shop_id: int,
+    timezone_name: str,
+    business_day: date,
+    payload: PromotionPreviewCheckRequest,
+) -> PromotionPreviewCheckResponse:
+    """只读实时校验促销草案参数（活动价核算、库存门槛、商品状态与时段冲突）。"""
+    sku_code = payload.sku_code.upper()
+    facts = await _load_sku_facts(session, shop_id, sku_code)
+    if facts is None:
+        raise AppError(404, "SKU_NOT_FOUND", f"当前店铺没有找到 {sku_code}。", detail="SKU not found")
+
+    discount_rate = compute_discount_rate(payload.discount)
+    promotion_price = compute_promotion_price(facts.current_price, discount_rate)
+    below_cost = promotion_price < facts.cost
+
+    block_reasons: list[str] = []
+    risk_warnings: list[str] = []
+    if below_cost:
+        risk_warnings.append(
+            f"促销价 ¥{promotion_price} 低于商品成本价 ¥{facts.cost}，存在负毛利风险，请谨慎审批。"
+        )
+    if facts.sku_status != "active" or facts.product_status != "active":
+        block_reasons.append("该商品或 SKU 当前不在售，无法提交促销审批。")
+    if facts.available_qty is None:
+        block_reasons.append("当前缺少可用库存快照。")
+    elif facts.available_qty < MINIMUM_PROMOTION_QTY:
+        block_reasons.append(f"可售库存 {facts.available_qty} 件，低于 {MINIMUM_PROMOTION_QTY} 件门槛。")
+
+    conflicts: list[str] = []
+    if payload.start_date <= business_day:
+        block_reasons.append(f"活动开始日期必须晚于当前业务日 {business_day}。")
+    else:
+        starts_at, ends_at = compute_activity_window(
+            payload.start_date, payload.duration_days, business_day, timezone_name
+        )
+        conflicts = await find_conflicting_promotions(
+            session,
+            shop_id=shop_id,
+            sku_id=facts.sku_id,
+            starts_at=starts_at,
+            ends_at=ends_at,
+            exclude_promotion_id=payload.exclude_promotion_id,
+        )
+        if conflicts:
+            block_reasons.append(f"所选时段与已有活动 {', '.join(conflicts)} 存在重叠。")
+
+    effective_status = facts.product_status if facts.product_status != "active" else facts.sku_status
+    return PromotionPreviewCheckResponse(
+        sku_code=sku_code,
+        product_name=facts.product_name,
+        sku_status=effective_status,
+        current_price=facts.current_price,
+        cost_price=facts.cost,
+        promotion_price=promotion_price,
+        available_qty=facts.available_qty,
+        minimum_qty=MINIMUM_PROMOTION_QTY,
+        conflict_count=len(conflicts),
+        conflict_promotion_nos=conflicts,
+        timezone=timezone_name,
+        eligible=len(block_reasons) == 0,
+        below_cost=below_cost,
+        block_reasons=block_reasons,
+        risk_warnings=risk_warnings,
+    )
+
+
+async def save_promotion_draft(
+    session: AsyncSession,
+    *,
+    organization_id: int,
+    shop_id: int,
+    timezone_name: str,
+    actor_id: int,
+    business_day: date,
+    payload: PromotionCreateRequest,
+) -> PromotionDetail:
+    """保存促销草案（仅创建 status='draft' 的活动，不生成审批单）。"""
+    sku_code = payload.sku_code.upper()
+    facts = await _load_sku_facts(session, shop_id, sku_code)
+    if facts is None:
+        raise AppError(404, "SKU_NOT_FOUND", f"当前店铺没有找到 {sku_code}。", detail="SKU not found")
+
+    shop_tz = ZoneInfo(timezone_name)
+    starts_at = datetime.combine(payload.start_date, time.min, shop_tz)
+    ends_at = datetime.combine(payload.start_date + timedelta(days=payload.duration_days), time.min, shop_tz)
+    discount_rate = compute_discount_rate(payload.discount)
+    promotion_price = compute_promotion_price(facts.current_price, discount_rate)
+    promotion_no = await next_promotion_no(session, shop_id, business_day)
+    activity_name = payload.name or f"{facts.product_name} {payload.discount.normalize()} 折促销"
+
+    promotion = Promotion(
+        shop_id=shop_id,
+        promotion_no=promotion_no,
+        name=activity_name,
+        version=1,
+        status="draft",
+        starts_at=starts_at,
+        ends_at=ends_at,
+        minimum_qty=MINIMUM_PROMOTION_QTY,
+        created_by=actor_id,
+    )
+    session.add(promotion)
+    await session.flush()
+
+    item = PromotionItem(
+        shop_id=shop_id,
+        promotion_id=promotion.id,
+        sku_id=facts.sku_id,
+        original_price=facts.current_price,
+        cost_price=facts.cost,
+        discount_rate=discount_rate,
+        promotion_price=promotion_price,
+    )
+    session.add(item)
+    await session.flush()
+
+    await write_audit_log(
+        session,
+        organization_id=organization_id,
+        shop_id=shop_id,
+        actor_id=actor_id,
+        action="promotion.draft_saved",
+        resource_type="promotion",
+        resource_id=promotion.id,
+        before_json=None,
+        after_json={
+            "promotion_no": promotion_no,
+            "version": 1,
+            "status": "draft",
+            "sku_code": sku_code,
+            "promotion_price": str(promotion_price),
+        },
+    )
+    detail = await get_promotion_detail(session, shop_id=shop_id, promotion_id=promotion.id)
+    assert detail is not None
+    return detail
+
+
+async def submit_draft_promotion(
+    session: AsyncSession,
+    *,
+    organization_id: int,
+    shop_id: int,
+    shop_name: str,
+    timezone_name: str,
+    promotion_id: int,
+    actor_id: int,
+    business_day: date,
+    payload: PromotionCreateRequest | None = None,
+    idempotency_key: str | None = None,
+) -> PromotionSubmitResponse:
+    """将已有促销草案提交人工审批，流转 draft -> pending_approval。"""
+    promotion = await session.scalar(
+        select(Promotion)
+        .where(Promotion.shop_id == shop_id, Promotion.id == promotion_id)
+        .with_for_update()
+    )
+    if promotion is None:
+        raise AppError(404, "PROMOTION_NOT_FOUND", "当前店铺没有找到该促销活动。", detail="Promotion not found")
+    if promotion.status != "draft":
+        raise AppError(
+            409,
+            "INVALID_PROMOTION_STATE",
+            "仅草案状态的促销活动可直接提交审批。",
+            detail=f"Cannot submit promotion in status {promotion.status}",
+        )
+
+    item = (
+        await session.scalars(
+            select(PromotionItem)
+            .where(PromotionItem.shop_id == shop_id, PromotionItem.promotion_id == promotion.id)
+            .with_for_update()
+        )
+    ).one()
+    existing_sku_code = (await session.scalars(select(Sku.sku_code).where(Sku.id == item.sku_id))).one()
+
+    target_sku = payload.sku_code.upper() if payload else existing_sku_code
+    target_discount = payload.discount if payload else discount_from_rate(item.discount_rate)
+    shop_tz = ZoneInfo(timezone_name)
+    target_start = payload.start_date if payload else promotion.starts_at.astimezone(shop_tz).date()
+    target_duration = (
+        payload.duration_days if payload else max(1, (promotion.ends_at - promotion.starts_at).days)
+    )
+
+    starts_at, ends_at = compute_activity_window(
+        target_start, target_duration, business_day, timezone_name
+    )
+    facts = await _load_sku_facts(session, shop_id, target_sku)
+    _validate_sku_eligibility(facts, target_sku, promotion.minimum_qty)
+
+    conflicts = await find_conflicting_promotions(
+        session,
+        shop_id=shop_id,
+        sku_id=facts.sku_id,
+        starts_at=starts_at,
+        ends_at=ends_at,
+        exclude_promotion_id=promotion.id,
+    )
+    if conflicts:
+        raise AppError(
+            409,
+            "PROMOTION_SCHEDULE_CONFLICT",
+            f"该 SKU 在所选时段与已有活动 {', '.join(conflicts)} 存在重叠，请调整活动时间。",
+            detail=f"Promotion overlaps with {', '.join(conflicts)}",
+        )
+
+    discount_rate = compute_discount_rate(target_discount)
+    promotion_price = compute_promotion_price(facts.current_price, discount_rate)
+    below_cost = promotion_price < facts.cost
+    risk_warnings: list[str] = []
+    if below_cost:
+        risk_warnings.append(
+            f"促销价 ¥{promotion_price} 低于商品成本价 ¥{facts.cost}，存在负毛利风险，请谨慎审批。"
+        )
+
+    assert_promotion_transition(promotion.status, "pending_approval")
+    before_json = {"status": promotion.status, "version": promotion.version}
+    promotion.status = "pending_approval"
+    promotion.starts_at = starts_at
+    promotion.ends_at = ends_at
+    if payload and payload.name:
+        promotion.name = payload.name
+
+    item.sku_id = facts.sku_id
+    item.original_price = facts.current_price
+    item.cost_price = facts.cost
+    item.discount_rate = discount_rate
+    item.promotion_price = promotion_price
+
+    return await _create_promotion_approval_and_audit(
+        session,
+        organization_id=organization_id,
+        shop_id=shop_id,
+        shop_name=shop_name,
+        timezone_name=timezone_name,
+        actor_id=actor_id,
+        business_day=business_day,
+        promotion=promotion,
+        facts=facts,
+        sku_code=target_sku,
+        discount=target_discount,
+        discount_rate=discount_rate,
+        promotion_price=promotion_price,
+        below_cost=below_cost,
+        risk_warnings=risk_warnings,
+        duration_days=target_duration,
+        idempotency_key=idempotency_key,
+        before_json=before_json,
+    )
 
 
 async def submit_promotion(
@@ -437,11 +815,11 @@ async def cancel_promotion(
             "仅原申请人或管理员可撤回该待审批活动。",
             detail="Only requester or admin can cancel promotion",
         )
-    if promotion.status != "pending_approval":
+    if promotion.status not in ("pending_approval", "draft"):
         raise AppError(
             409,
             "INVALID_PROMOTION_STATE",
-            "仅待审批状态的促销活动支持撤回。",
+            "仅草案或待审批状态的促销活动支持撤回。",
             detail=f"Cannot cancel promotion in status {promotion.status}",
         )
 

@@ -12,8 +12,23 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.clock import DEFAULT_SHOP_TIMEZONE, BusinessClock
 from app.core.errors import AppError
 from app.core.telemetry import get_trace_id
-from app.models import Job, OutboxEvent, PriceChangeRequest, Promotion, Refund, Role, Shop
-from app.schemas.jobs import JobDetail, JobStatus, JobSummary, JobTab, JobType
+from app.models import (
+    AgentTask,
+    AgentToolCall,
+    Approval,
+    Inventory,
+    Job,
+    OutboxEvent,
+    PriceChangeRequest,
+    Product,
+    Promotion,
+    Refund,
+    Role,
+    Shop,
+    Sku,
+)
+from app.schemas.audit import AgentToolCallTraceItem
+from app.schemas.jobs import JobDetail, JobStateDiffItem, JobStatus, JobSummary, JobTab, JobType
 from app.services.approval_registry import get_approval_handler
 from app.services.audit import list_resource_audit_logs, write_audit_log
 from app.services.notifications import create_notification, notify_shop_roles
@@ -440,6 +455,91 @@ def _job_retry_meta(status: str) -> tuple[bool, str | None]:
     return False, None
 
 
+def _resolve_job_stage(job: Job, resource_status: str | None = None) -> str:
+    if job.status == "dead_lettered":
+        return (job.last_error or "重试超限，等待人工处理")[:40]
+    if job.status == "failed":
+        return f"业务复核失败（{resource_status or '已拦截'}）"
+    if job.status == "retrying":
+        return f"自动退避重试中（{job.attempts}/{job.max_attempts}）"
+    if job.status == "succeeded":
+        if job.job_type == "promotion_schedule":
+            return "审批后业务复核通过"
+        if job.job_type == "promotion_activate":
+            return "到点生效完成"
+        if job.job_type == "promotion_complete":
+            return "到期结束完成"
+        return "执行完成"
+    if job.status == "running":
+        return "正在执行业务复核"
+    return "等待投递执行"
+
+
+async def _build_job_state_diff(
+    session: AsyncSession,
+    *,
+    shop_id: int,
+    job: Job,
+    resource_status: str | None,
+) -> list[JobStateDiffItem]:
+    if job.status != "failed":
+        return []
+    approval = await session.scalar(
+        select(Approval)
+        .where(
+            Approval.shop_id == shop_id,
+            Approval.resource_type == job.resource_type,
+            Approval.resource_id == job.resource_id,
+            Approval.resource_version == job.resource_version,
+        )
+        .order_by(Approval.id.desc())
+        .limit(1)
+    )
+    snap = (approval.payload_snapshot or {}) if approval else {}
+    diffs: list[JobStateDiffItem] = []
+
+    sku_code = str(snap.get("sku_code") or (job.payload or {}).get("sku_code") or "").upper()
+    if sku_code:
+        sku_row = (
+            await session.execute(
+                select(Sku, Product.status, Inventory.available_qty)
+                .join(Product, (Product.shop_id == Sku.shop_id) & (Product.id == Sku.product_id))
+                .outerjoin(Inventory, Inventory.sku_id == Sku.id)
+                .where(Sku.shop_id == shop_id, Sku.sku_code == sku_code)
+            )
+        ).one_or_none()
+        if sku_row is not None:
+            sku, prod_status, avail = sku_row
+            eff_status = "在售" if (prod_status == "active" and sku.status == "active") else "已下架"
+            diffs.append(JobStateDiffItem(label="审批快照 SKU 状态", snapshot_value="在售", actual_value=eff_status))
+            snap_price = snap.get("original_price") or snap.get("old_price")
+            if snap_price is not None:
+                diffs.append(
+                    JobStateDiffItem(
+                        label="基准售价对照",
+                        snapshot_value=f"¥{snap_price}",
+                        actual_value=f"¥{sku.current_price:.2f}",
+                    )
+                )
+            if snap.get("available_qty_snapshot") is not None and avail is not None:
+                diffs.append(
+                    JobStateDiffItem(
+                        label="可售库存对照",
+                        snapshot_value=f"{snap['available_qty_snapshot']} 件",
+                        actual_value=f"{avail} 件",
+                    )
+                )
+
+    diffs.append(
+        JobStateDiffItem(
+            label="关联资源状态",
+            snapshot_value=f"已批准 V{job.resource_version}",
+            actual_value=resource_status or "failed",
+        )
+    )
+    return diffs
+
+
 def _resolve_job_resource_meta(
     job: Job,
     *,
@@ -535,6 +635,7 @@ async def list_jobs(
                 job_no=job.job_no,
                 job_type=cast(JobType, job.job_type),
                 status=cast(JobStatus, job.status),
+                current_stage=_resolve_job_stage(job),
                 resource_type=job.resource_type,
                 resource_id=job.resource_id,
                 resource_no=resource_no,
@@ -626,12 +727,50 @@ async def get_job_detail(
         resource_type=job.resource_type,
         resource_id=job.resource_id,
     )
+    job_note_logs = await list_resource_audit_logs(
+        session,
+        shop_id=shop_id,
+        resource_type="job",
+        resource_id=job.id,
+    )
+    manual_notes = [entry for entry in job_note_logs if entry.action == "job.manual_note"]
+
+    tool_calls: list[AgentToolCallTraceItem] = []
+    if job.trace_id:
+        tc_rows = (
+            await session.scalars(
+                select(AgentToolCall)
+                .join(AgentTask, AgentTask.id == AgentToolCall.task_id)
+                .where(AgentTask.trace_id == job.trace_id)
+                .order_by(AgentToolCall.id.asc())
+            )
+        ).all()
+        tool_calls = [
+            AgentToolCallTraceItem(
+                id=tc.id,
+                tool_name=tc.tool_name,
+                status=tc.status,
+                duration_ms=tc.duration_ms,
+                error=tc.error,
+                response_summary=tc.response_summary,
+                created_at=tc.created_at,
+            )
+            for tc in tc_rows
+        ]
+
+    state_diff = await _build_job_state_diff(
+        session,
+        shop_id=shop_id,
+        job=job,
+        resource_status=resource_status,
+    )
     can_retry, retry_hint = _job_retry_meta(job.status)
     return JobDetail(
         id=job.id,
         job_no=job.job_no,
         job_type=cast(JobType, job.job_type),
         status=cast(JobStatus, job.status),
+        current_stage=_resolve_job_stage(job, resource_status),
         resource_type=job.resource_type,
         resource_id=job.resource_id,
         resource_no=resource_no,
@@ -646,10 +785,46 @@ async def get_job_detail(
         created_at=job.created_at,
         updated_at=job.updated_at,
         idempotency_key=job.idempotency_key,
+        trace_id=job.trace_id,
         payload=job.payload or {},
         result_json=job.result_json,
         resource_status=resource_status,
         can_retry=can_retry,
         retry_hint=retry_hint,
         audit_logs=audit_logs,
+        tool_calls=tool_calls,
+        state_diff=state_diff,
+        manual_notes=manual_notes,
     )
+
+
+async def add_job_manual_note(
+    session: AsyncSession,
+    *,
+    organization_id: int,
+    shop_id: int,
+    job_id: int,
+    actor_id: int,
+    note: str,
+) -> JobDetail:
+    job = await session.scalar(
+        select(Job).where(Job.shop_id == shop_id, Job.id == job_id).with_for_update()
+    )
+    if job is None:
+        raise AppError(404, "JOB_NOT_FOUND", "当前店铺没有找到该任务。", detail="Job not found")
+    await write_audit_log(
+        session,
+        organization_id=organization_id,
+        shop_id=shop_id,
+        actor_id=actor_id,
+        action="job.manual_note",
+        resource_type="job",
+        resource_id=job.id,
+        before_json=None,
+        after_json={"job_no": job.job_no, "note": note},
+        metadata_json={"resource_type": job.resource_type, "resource_id": job.resource_id},
+    )
+    await session.flush()
+    detail = await get_job_detail(session, shop_id=shop_id, job_id=job.id)
+    assert detail is not None
+    return detail

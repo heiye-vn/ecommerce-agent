@@ -174,12 +174,20 @@ def test_catalog_requires_session_and_only_returns_authorized_shop_rows(
     response = auth_client.get(url, headers=headers)
     assert response.status_code == 200
     assert response.headers["Cache-Control"] == "no-store"
-    assert response.json() == [{
-        "sku_code": "SKU-001", "product_name": "轻食谷物礼盒", "category": "食品", "status": "active",
-        "current_price": "199.00", "available_qty": 300, "reserved_qty": 0,
+    rows = response.json()
+    assert len(rows) == 2
+    assert all(isinstance(r["sku_id"], int) and r["sku_id"] > 0 for r in rows)
+    assert all(isinstance(r["product_id"], int) and r["product_id"] > 0 for r in rows)
+    assert [{k: v for k, v in r.items() if k not in {"sku_id", "product_id"}} for r in rows] == [{
+        "spu_code": f"SPU-{rows[0]['product_id']:03d}",
+        "sku_code": "SKU-001", "product_name": "轻食谷物礼盒", "category": "食品", "spec": None,
+        "status": "active", "cost": "119.00", "current_price": "199.00",
+        "available_qty": 300, "reserved_qty": 0,
     }, {
-        "sku_code": "SKU-002", "product_name": "未盘点商品", "category": "食品", "status": "inactive",
-        "current_price": "20.00", "available_qty": None, "reserved_qty": None,
+        "spu_code": f"SPU-{rows[1]['product_id']:03d}",
+        "sku_code": "SKU-002", "product_name": "未盘点商品", "category": "食品", "spec": None,
+        "status": "inactive", "cost": "10.00", "current_price": "20.00",
+        "available_qty": None, "reserved_qty": None,
     }]
     for shop_id in denied_shop_ids:
         assert auth_client.get(f"/api/shops/{shop_id}/catalog", headers=headers).status_code == 403

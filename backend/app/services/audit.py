@@ -1,11 +1,13 @@
+import json
 from datetime import date, datetime, time, timedelta
-from typing import Any
+from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.clock import DEFAULT_SHOP_TIMEZONE
+from app.core.errors import AppError
 from app.core.telemetry import get_trace_id
 from app.models.agent import AgentSession, AgentTask, AgentToolCall
 from app.models.org import Shop, User
@@ -16,8 +18,36 @@ from app.schemas.audit import (
     AgentTraceListResponse,
     AuditListResponse,
     AuditRecordItem,
+    FlatCallDetailResponse,
+    FlatCallImpactStep,
+    FlatCallListResponse,
+    FlatCallRecordItem,
 )
 from app.schemas.promotions import AuditLogEntry
+
+TOOL_PURPOSE_MAP: dict[str, str] = {
+    "query_sales": "销量查询",
+    "query_catalog": "商品与 SKU 详情",
+    "query_order": "订单与退款资格核查",
+    "search_knowledge": "知识库规则检索",
+    "get_analytics_overview": "经营指标聚合查询",
+    "get_daily_report": "经营日报查询",
+    "get_inventory_turnover": "库存周转查询",
+    "get_catalog_health": "商品资料与补货巡检",
+    "list_promotions": "活动冲突检查",
+    "get_promotion_review": "活动效果复盘",
+}
+
+TASK_MODEL_PURPOSE_MAP: dict[str, str] = {
+    "sales_query": "识别销量查询意图与口径归纳",
+    "knowledge_qa": "知识库语义问答归纳",
+    "promotion_preview": "识别促销意图与方案生成",
+    "promotion_clarify": "追问补全促销参数",
+    "promotion_submit": "确认促销方案提交意图",
+    "price_change_preview": "识别调价意图与方案生成",
+    "refund_preview": "识别退款意图与方案生成",
+    "analytics_research": "多 Agent 协同规划与事实归纳",
+}
 
 
 async def write_audit_log(
@@ -242,3 +272,232 @@ async def list_shop_agent_traces(
             )
         )
     return AgentTraceListResponse(items=items, total=total)
+
+
+def _format_tool_target(request_json: dict[str, Any] | None, shop_name: str) -> str:
+    req = request_json or {}
+    sku = req.get("sku_code") or req.get("sku")
+    order_no = req.get("order_no")
+    query_txt = req.get("query")
+    if sku:
+        return f"{shop_name} · {str(sku).upper()}"
+    if order_no:
+        return f"{shop_name} · {order_no}"
+    if query_txt:
+        return f"{shop_name} · {str(query_txt)[:36]}"
+    return shop_name
+
+
+async def list_shop_flat_calls(
+    session: AsyncSession,
+    *,
+    shop_id: int,
+    call_type: Literal["model", "tool"] | None = None,
+    status: str | None = None,
+    trace_id: str | None = None,
+    keyword: str | None = None,
+    limit: int = 80,
+) -> FlatCallListResponse:
+    shop_name = (await session.scalar(select(Shop.name).where(Shop.id == shop_id))) or f"店铺 #{shop_id}"
+    stmt = (
+        select(AgentTask, AgentSession, User.name)
+        .join(AgentSession, AgentSession.id == AgentTask.session_id)
+        .join(User, User.id == AgentSession.user_id)
+        .where(AgentSession.shop_id == shop_id)
+        .order_by(AgentTask.created_at.desc(), AgentTask.id.desc())
+        .limit(100)
+    )
+    if trace_id:
+        stmt = stmt.where(AgentTask.trace_id == trace_id.strip())
+    task_rows = (await session.execute(stmt)).all()
+    task_ids = [t.id for t, _s, _u in task_rows]
+    calls_by_task: dict[int, list[AgentToolCall]] = {tid: [] for tid in task_ids}
+    if task_ids:
+        for call in (
+            await session.scalars(
+                select(AgentToolCall)
+                .where(AgentToolCall.task_id.in_(task_ids))
+                .order_by(AgentToolCall.created_at.desc(), AgentToolCall.id.desc())
+            )
+        ).all():
+            calls_by_task.setdefault(call.task_id, []).append(call)
+
+    flat_items: list[FlatCallRecordItem] = []
+    for task, _sess, _uname in task_rows:
+        task_no = f"T-{task.id}"
+        for call in calls_by_task.get(task.id, []):
+            summary_txt = call.error or json.dumps(call.response_summary or {}, ensure_ascii=False)
+            flat_items.append(
+                FlatCallRecordItem(
+                    call_id=f"tool-{call.id}",
+                    task_id=task.id,
+                    task_no=task_no,
+                    call_type="tool",
+                    purpose=TOOL_PURPOSE_MAP.get(call.tool_name, call.tool_name),
+                    target=_format_tool_target(call.request_json, shop_name),
+                    status=call.status,
+                    duration_ms=call.duration_ms or 0,
+                    error=call.error,
+                    summary=summary_txt[:180],
+                    trace_id=task.trace_id,
+                    created_at=call.created_at,
+                )
+            )
+        if task.llm_provider or task.model_name:
+            raw_msg = str((task.input_json or {}).get("message") or "")
+            model_status = "failed" if task.status == "unsupported" else "succeeded"
+            flat_items.append(
+                FlatCallRecordItem(
+                    call_id=f"model-{task.id}",
+                    task_id=task.id,
+                    task_no=task_no,
+                    call_type="model",
+                    purpose=TASK_MODEL_PURPOSE_MAP.get(task.task_type, task.task_type),
+                    target=f"{task.llm_provider or 'gateway'} / {task.model_name or 'default'}",
+                    status=model_status,
+                    duration_ms=sum(c.duration_ms or 0 for c in calls_by_task.get(task.id, [])),
+                    error=None,
+                    summary=raw_msg[:120] or task.task_type,
+                    trace_id=task.trace_id,
+                    created_at=task.created_at,
+                )
+            )
+
+    filtered: list[FlatCallRecordItem] = []
+    kw = keyword.strip().lower() if keyword and keyword.strip() else None
+    for item in sorted(flat_items, key=lambda x: x.created_at, reverse=True):
+        if call_type and item.call_type != call_type:
+            continue
+        if status and item.status != status:
+            continue
+        if kw and not (
+            kw in item.task_no.lower()
+            or kw in item.purpose.lower()
+            or kw in item.target.lower()
+            or kw in item.summary.lower()
+            or (item.trace_id and kw in item.trace_id.lower())
+        ):
+            continue
+        filtered.append(item)
+
+    return FlatCallListResponse(items=filtered[:limit], total=len(filtered))
+
+
+async def get_shop_flat_call_detail(
+    session: AsyncSession,
+    *,
+    shop_id: int,
+    call_id: str,
+) -> FlatCallDetailResponse:
+    shop_name = (await session.scalar(select(Shop.name).where(Shop.id == shop_id))) or f"店铺 #{shop_id}"
+    if call_id.startswith("tool-") and call_id[5:].isdigit():
+        raw_id = int(call_id[5:])
+        row = (
+            await session.execute(
+                select(AgentToolCall, AgentTask, AgentSession, User.name)
+                .join(AgentTask, AgentTask.id == AgentToolCall.task_id)
+                .join(AgentSession, AgentSession.id == AgentTask.session_id)
+                .join(User, User.id == AgentSession.user_id)
+                .where(AgentSession.shop_id == shop_id, AgentToolCall.id == raw_id)
+            )
+        ).one_or_none()
+        if row is None:
+            raise AppError(404, "CALL_NOT_FOUND", "当前店铺没有找到该调用记录。", detail="Call not found")
+        call, task, _sess, actor_name = row
+        summary_txt = call.error or json.dumps(call.response_summary or {}, ensure_ascii=False)
+        impact_steps = [
+            FlatCallImpactStep(
+                title="确认查询对象",
+                detail=_format_tool_target(call.request_json, shop_name),
+                status="done",
+            ),
+            FlatCallImpactStep(
+                title=f"调用工具 {call.tool_name}",
+                detail=call.error or "工具返回真实数据库快照",
+                status="failed" if call.status == "failed" else "done",
+            ),
+            FlatCallImpactStep(
+                title="后续业务方案护栏",
+                detail=(
+                    "已停止依赖该结果的方案生成与审批提交，未写入任何业务表"
+                    if call.status == "failed"
+                    else "工具结果已写入当前会话事实栏"
+                ),
+                status="blocked" if call.status == "failed" else "done",
+            ),
+        ]
+        advice = (
+            "请排查对应业务依赖或沙箱故障注入规则，恢复后在 Agent 对话重新发起查询；切勿使用过期缓存数据代替实时结果。"
+            if call.status == "failed"
+            else "本次工具调用正常完成，仅记录用于排障与审计追溯。"
+        )
+        return FlatCallDetailResponse(
+            call_id=call_id,
+            task_id=task.id,
+            task_no=f"T-{task.id}",
+            call_type="tool",
+            purpose=TOOL_PURPOSE_MAP.get(call.tool_name, call.tool_name),
+            target=_format_tool_target(call.request_json, shop_name),
+            status=call.status,
+            duration_ms=call.duration_ms or 0,
+            error=call.error,
+            summary=summary_txt,
+            trace_id=task.trace_id,
+            created_at=call.created_at,
+            shop_name=shop_name,
+            actor_name=actor_name,
+            task_type=task.task_type,
+            task_status=task.status,
+            user_message=str((task.input_json or {}).get("message") or ""),
+            llm_provider=task.llm_provider,
+            model_name=task.model_name,
+            impact_steps=impact_steps,
+            advice=advice,
+        )
+
+    if call_id.startswith("model-") and call_id[6:].isdigit():
+        raw_task_id = int(call_id[6:])
+        model_row = (
+            await session.execute(
+                select(AgentTask, AgentSession, User.name)
+                .join(AgentSession, AgentSession.id == AgentTask.session_id)
+                .join(User, User.id == AgentSession.user_id)
+                .where(AgentSession.shop_id == shop_id, AgentTask.id == raw_task_id)
+            )
+        ).one_or_none()
+        if model_row is None:
+            raise AppError(404, "CALL_NOT_FOUND", "当前店铺没有找到该调用记录。", detail="Call not found")
+        task, _sess, actor_name = model_row
+        failed = task.status == "unsupported"
+        return FlatCallDetailResponse(
+            call_id=call_id,
+            task_id=task.id,
+            task_no=f"T-{task.id}",
+            call_type="model",
+            purpose=TASK_MODEL_PURPOSE_MAP.get(task.task_type, task.task_type),
+            target=f"{task.llm_provider or 'gateway'} / {task.model_name or 'default'}",
+            status="failed" if failed else "succeeded",
+            duration_ms=0,
+            error="当前请求不在受支持能力边界内" if failed else None,
+            summary=str((task.input_json or {}).get("message") or task.task_type),
+            trace_id=task.trace_id,
+            created_at=task.created_at,
+            shop_name=shop_name,
+            actor_name=actor_name,
+            task_type=task.task_type,
+            task_status=task.status,
+            user_message=str((task.input_json or {}).get("message") or ""),
+            llm_provider=task.llm_provider,
+            model_name=task.model_name,
+            impact_steps=[
+                FlatCallImpactStep(title="接收用户提问", detail=shop_name, status="done"),
+                FlatCallImpactStep(
+                    title="模型意图与回答生成",
+                    detail=f"{task.llm_provider or 'gateway'} / {task.model_name or 'default'}",
+                    status="failed" if failed else "done",
+                ),
+            ],
+            advice="模型渠道由后端 .env 托管，前端仅展示调用摘要与边界提示。",
+        )
+
+    raise AppError(404, "CALL_NOT_FOUND", "无效的调用记录编号。", detail="Invalid call_id")

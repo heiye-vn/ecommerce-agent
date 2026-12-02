@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -55,3 +55,41 @@ class AgentTaskTraceItem(BaseModel):
 class AgentTraceListResponse(BaseModel):
     items: list[AgentTaskTraceItem]
     total: int
+
+
+class FlatCallRecordItem(BaseModel):
+    call_id: str
+    task_id: int
+    task_no: str
+    call_type: Literal["model", "tool"]
+    purpose: str
+    target: str
+    status: str
+    duration_ms: int
+    error: str | None = None
+    summary: str
+    trace_id: str | None = None
+    created_at: datetime
+
+
+class FlatCallListResponse(BaseModel):
+    items: list[FlatCallRecordItem]
+    total: int
+
+
+class FlatCallImpactStep(BaseModel):
+    title: str
+    detail: str
+    status: Literal["done", "failed", "blocked"]
+
+
+class FlatCallDetailResponse(FlatCallRecordItem):
+    shop_name: str
+    actor_name: str
+    task_type: str
+    task_status: str
+    user_message: str
+    llm_provider: str | None = None
+    model_name: str | None = None
+    impact_steps: list[FlatCallImpactStep] = Field(default_factory=list)
+    advice: str

@@ -5,6 +5,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 PromotionStatus = Literal[
+    "draft",
     "pending_approval",
     "approved",
     "scheduled",
@@ -24,6 +25,34 @@ class PromotionCreateRequest(BaseModel):
     discount: Decimal = Field(gt=0, lt=10, max_digits=8, decimal_places=4)
     start_date: date
     duration_days: int = Field(ge=1, le=365)
+
+
+class PromotionPreviewCheckRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    sku_code: str = Field(min_length=1, max_length=64)
+    discount: Decimal = Field(gt=0, lt=10, max_digits=8, decimal_places=4)
+    start_date: date
+    duration_days: int = Field(ge=1, le=365)
+    exclude_promotion_id: int | None = None
+
+
+class PromotionPreviewCheckResponse(BaseModel):
+    sku_code: str
+    product_name: str
+    sku_status: str
+    current_price: Decimal
+    cost_price: Decimal
+    promotion_price: Decimal
+    available_qty: int | None = None
+    minimum_qty: int
+    conflict_count: int = 0
+    conflict_promotion_nos: list[str] = Field(default_factory=list)
+    timezone: str
+    eligible: bool
+    below_cost: bool = False
+    block_reasons: list[str] = Field(default_factory=list)
+    risk_warnings: list[str] = Field(default_factory=list)
 
 
 class PromotionReviseRequest(BaseModel):

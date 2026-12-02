@@ -7,15 +7,31 @@ from sqlalchemy import and_, case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import AppError
-from app.models import Inventory, Order, OrderItem, Product, Shop, Sku
+from app.models import (
+    Inventory,
+    InventoryMovement,
+    Order,
+    OrderItem,
+    PriceHistory,
+    Product,
+    Promotion,
+    PromotionItem,
+    Shop,
+    Sku,
+)
 from app.schemas.catalog import (
+    CatalogCheckItem,
     CatalogHealthIssue,
     CatalogHealthResponse,
     CatalogSku,
+    CatalogSkuDetail,
+    CatalogSkuUpdateRequest,
     ReplenishmentSuggestionItem,
+    SkuPromotionBrief,
 )
+from app.services.audit import write_audit_log
 from app.services.inventory import LOW_STOCK_THRESHOLD
-from app.services.orders import PAID_ORDER_STATUSES
+from app.services.orders import PAID_ORDER_STATUSES, sku_sales
 
 LOW_MARGIN_THRESHOLD = Decimal("0.15")
 
@@ -23,16 +39,228 @@ LOW_MARGIN_THRESHOLD = Decimal("0.15")
 async def list_skus(session: AsyncSession, shop_id: int) -> list[CatalogSku]:
     query = (
         select(
-            Sku.sku_code, Product.name.label("product_name"), Product.category,
+            Sku.id.label("sku_id"),
+            Sku.product_id,
+            Sku.sku_code,
+            Product.name.label("product_name"),
+            Product.category,
+            Sku.spec,
             case((Product.status != "active", Product.status), else_=Sku.status).label("status"),
-            Sku.current_price, Inventory.available_qty, Inventory.reserved_qty,
+            Sku.cost,
+            Sku.current_price,
+            Inventory.available_qty,
+            Inventory.reserved_qty,
         )
         .join(Product, and_(Sku.shop_id == Product.shop_id, Sku.product_id == Product.id))
         .outerjoin(Inventory, Inventory.sku_id == Sku.id)
         .where(Sku.shop_id == shop_id)
         .order_by(Sku.sku_code)
     )
-    return [CatalogSku.model_validate(row) for row in (await session.execute(query)).mappings()]
+    rows = (await session.execute(query)).mappings().all()
+    return [
+        CatalogSku.model_validate(
+            {
+                **row,
+                "spu_code": f"SPU-{int(row['product_id']):03d}",
+            }
+        )
+        for row in rows
+    ]
+
+
+async def get_sku_detail(
+    session: AsyncSession,
+    *,
+    shop_id: int,
+    sku_id: int,
+    as_of: date,
+    timezone_name: str,
+) -> CatalogSkuDetail:
+    row = (
+        await session.execute(
+            select(
+                Sku,
+                Product,
+                Inventory,
+                Shop.name.label("shop_name"),
+            )
+            .join(Product, and_(Sku.shop_id == Product.shop_id, Sku.product_id == Product.id))
+            .join(Shop, Shop.id == Sku.shop_id)
+            .outerjoin(Inventory, Inventory.sku_id == Sku.id)
+            .where(Sku.shop_id == shop_id, Sku.id == sku_id)
+        )
+    ).one_or_none()
+    if row is None:
+        raise AppError(404, "SKU_NOT_FOUND", "当前店铺没有找到该商品 SKU。", detail="SKU not found")
+    sku, product, inventory, shop_name = row
+    effective_status = product.status if product.status != "active" else sku.status
+
+    sales = await sku_sales(
+        session,
+        shop_id=shop_id,
+        sku_code=sku.sku_code,
+        as_of=as_of,
+        timezone_name=timezone_name,
+    )
+    last_price_changed_at = await session.scalar(
+        select(PriceHistory.changed_at)
+        .where(PriceHistory.shop_id == shop_id, PriceHistory.sku_id == sku.id)
+        .order_by(PriceHistory.changed_at.desc(), PriceHistory.id.desc())
+        .limit(1)
+    )
+    last_inventory_synced_at = await session.scalar(
+        select(InventoryMovement.created_at)
+        .where(InventoryMovement.sku_id == sku.id)
+        .order_by(InventoryMovement.created_at.desc(), InventoryMovement.id.desc())
+        .limit(1)
+    )
+
+    promo_rows = (
+        await session.execute(
+            select(Promotion, PromotionItem.promotion_price)
+            .join(
+                PromotionItem,
+                and_(
+                    PromotionItem.shop_id == Promotion.shop_id,
+                    PromotionItem.promotion_id == Promotion.id,
+                ),
+            )
+            .where(Promotion.shop_id == shop_id, PromotionItem.sku_id == sku.id)
+            .order_by(Promotion.id.desc())
+            .limit(10)
+        )
+    ).all()
+    promotions = [
+        SkuPromotionBrief(
+            id=promo.id,
+            promotion_no=promo.promotion_no,
+            name=promo.name,
+            version=promo.version,
+            status=promo.status,
+            promotion_price=promo_price,
+            starts_at=promo.starts_at,
+            ends_at=promo.ends_at,
+        )
+        for promo, promo_price in promo_rows
+    ]
+
+    name_ok = bool(product.name.strip() and product.category.strip())
+    price_ok = sku.current_price > Decimal("0")
+    inv_ok = inventory is not None
+    checks = [
+        CatalogCheckItem(
+            title="商品名称和规格齐全",
+            detail=f"规格：{sku.spec or '默认规格'}" if name_ok else "商品名称或所属分类待补充。",
+            ok=name_ok,
+        ),
+        CatalogCheckItem(
+            title="当前售价有效",
+            detail=(
+                f"最近调价：{last_price_changed_at:%Y-%m-%d %H:%M}"
+                if last_price_changed_at
+                else f"当前生效售价 ¥{sku.current_price:.2f}"
+            ),
+            ok=price_ok,
+        ),
+        CatalogCheckItem(
+            title="库存快照可用",
+            detail=(
+                f"最后同步：{last_inventory_synced_at:%Y-%m-%d %H:%M}"
+                if last_inventory_synced_at
+                else ("当前无库存快照记录" if not inv_ok else "当前可用快照正常")
+            ),
+            ok=inv_ok,
+        ),
+    ]
+
+    return CatalogSkuDetail(
+        sku_id=sku.id,
+        product_id=product.id,
+        spu_code=f"SPU-{product.id:03d}",
+        sku_code=sku.sku_code,
+        product_name=product.name,
+        category=product.category,
+        spec=sku.spec,
+        status=effective_status,
+        cost=sku.cost,
+        current_price=sku.current_price,
+        available_qty=inventory.available_qty if inventory is not None else None,
+        reserved_qty=inventory.reserved_qty if inventory is not None else None,
+        shop_id=shop_id,
+        shop_name=shop_name,
+        timezone=timezone_name,
+        sales_7d_units=sales.units_sold if sales else 0,
+        sales_start_date=sales.start_date if sales else None,
+        sales_end_date=sales.end_date if sales else None,
+        last_price_changed_at=last_price_changed_at,
+        last_inventory_synced_at=last_inventory_synced_at,
+        checks=checks,
+        promotions=promotions,
+    )
+
+
+async def update_sku_profile(
+    session: AsyncSession,
+    *,
+    organization_id: int,
+    shop_id: int,
+    sku_id: int,
+    actor_id: int,
+    as_of: date,
+    timezone_name: str,
+    payload: CatalogSkuUpdateRequest,
+) -> CatalogSkuDetail:
+    """更新当前店铺商品与 SKU 基础资料（严禁直接修改售价或库存）。"""
+    row = (
+        await session.execute(
+            select(Sku, Product)
+            .join(Product, and_(Sku.shop_id == Product.shop_id, Sku.product_id == Product.id))
+            .where(Sku.shop_id == shop_id, Sku.id == sku_id)
+            .with_for_update()
+        )
+    ).one_or_none()
+    if row is None:
+        raise AppError(404, "SKU_NOT_FOUND", "当前店铺没有找到该商品 SKU。", detail="SKU not found")
+    sku, product = row
+
+    before_json = {
+        "product_name": product.name,
+        "category": product.category,
+        "spec": sku.spec,
+        "status": product.status if product.status != "active" else sku.status,
+    }
+    product.name = payload.product_name
+    product.category = payload.category
+    sku.spec = payload.spec.strip() if payload.spec and payload.spec.strip() else None
+    sku.status = payload.status
+    if payload.status == "active" and product.status != "active":
+        product.status = "active"
+    await session.flush()
+
+    after_json = {
+        "product_name": product.name,
+        "category": product.category,
+        "spec": sku.spec,
+        "status": payload.status,
+    }
+    await write_audit_log(
+        session,
+        organization_id=organization_id,
+        shop_id=shop_id,
+        actor_id=actor_id,
+        action="catalog.updated",
+        resource_type="sku",
+        resource_id=sku.id,
+        before_json=before_json,
+        after_json=after_json,
+    )
+    return await get_sku_detail(
+        session,
+        shop_id=shop_id,
+        sku_id=sku_id,
+        as_of=as_of,
+        timezone_name=timezone_name,
+    )
 
 
 async def get_catalog_health_and_replenishment(

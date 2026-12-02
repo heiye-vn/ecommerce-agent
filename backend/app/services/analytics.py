@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.errors import AppError
 from app.models import (
     Inventory,
+    InventoryMovement,
     Order,
     OrderItem,
     Product,
@@ -391,9 +392,26 @@ async def get_inventory_turnover(
         .subquery()
     )
 
+    delta_rows = (
+        await session.execute(
+            select(
+                InventoryMovement.sku_id,
+                func.coalesce(func.sum(InventoryMovement.available_delta), 0),
+            )
+            .where(
+                InventoryMovement.shop_id == shop_id,
+                InventoryMovement.created_at >= win_start,
+                InventoryMovement.created_at < win_end,
+            )
+            .group_by(InventoryMovement.sku_id)
+        )
+    ).all()
+    net_delta_by_sku: dict[int, int] = {int(sid): int(d or 0) for sid, d in delta_rows}
+
     rows = (
         await session.execute(
             select(
+                Sku.id,
                 Sku.sku_code,
                 Product.name,
                 Product.category,
@@ -412,14 +430,18 @@ async def get_inventory_turnover(
     items: list[SkuTurnoverItem] = []
     total_units = 0
     total_available = 0
+    total_avg_available = 0
     low_stock_items: list[SkuTurnoverItem] = []
 
-    for code, name, category, available, reserved, units in rows:
+    for sku_id, code, name, category, available, reserved, units in rows:
         sold = int(units or 0)
         avail = int(available or 0)
         resv = int(reserved or 0)
+        start_avail = max(0, avail - net_delta_by_sku.get(int(sku_id), 0))
+        avg_daily_avail = max(0, round((start_avail + avail) / 2))
         total_units += sold
         total_available += avail
+        total_avg_available += avg_daily_avail
         turnover = (
             (Decimal(sold) / Decimal(avail)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
             if avail > 0
@@ -432,6 +454,7 @@ async def get_inventory_turnover(
             category=category,
             units_sold=sold,
             available_qty=avail,
+            avg_daily_available_qty=avg_daily_avail,
             reserved_qty=resv,
             turnover_rate=turnover,
             low_stock=is_low,
@@ -497,6 +520,7 @@ async def get_inventory_turnover(
         end_date=as_of,
         total_units_sold=total_units,
         total_available_qty=total_available,
+        total_avg_daily_available_qty=total_avg_available,
         overall_turnover_rate=overall_turnover,
         low_stock_count=len(low_stock_items),
         low_stock_threshold=LOW_STOCK_THRESHOLD,

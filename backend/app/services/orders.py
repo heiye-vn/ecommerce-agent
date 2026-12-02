@@ -2,6 +2,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
+from typing import Literal
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import and_, case, distinct, func, select
@@ -9,7 +10,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.clock import DEFAULT_SHOP_TIMEZONE
 from app.models import Order, OrderItem, Product, Refund, Shop, Sku
-from app.schemas.orders import OrderDetail, OrderLine, OrderRefundBrief, OrderSummary, SkuSales
+from app.schemas.orders import (
+    OrderDetail,
+    OrderEventItem,
+    OrderLine,
+    OrderRefundBrief,
+    OrderSummary,
+    SkuSales,
+)
 
 # 采用支付件数口径：曾支付成功的订单均计入销量，后续退款不抵扣
 PAID_ORDER_STATUSES = ("paid", "partially_refunded", "refunded")
@@ -100,6 +108,30 @@ def compute_order_refund_eligibility(
     )
 
 
+def _resolve_aftersales_status(
+    order: Order,
+    *,
+    refunded_amount: Decimal,
+    in_flight_refund_amount: Decimal,
+    latest_refund_status: str | None = None,
+) -> str:
+    if latest_refund_status == "pending_approval":
+        return "refund_pending"
+    if latest_refund_status in ("approved", "processing"):
+        return "refund_processing"
+    if in_flight_refund_amount > Decimal("0.00"):
+        return "refund_processing"
+    if order.status == "refunded" or (
+        order.paid_amount > Decimal("0.00") and refunded_amount >= order.paid_amount
+    ):
+        return "refunded"
+    if order.status == "partially_refunded" or refunded_amount > Decimal("0.00"):
+        return "partial_refunded"
+    if latest_refund_status == "failed":
+        return "refund_failed"
+    return "none"
+
+
 def summarize(
     order: Order,
     sku_codes: list[str],
@@ -107,12 +139,19 @@ def summarize(
     *,
     refunded_amount: Decimal = Decimal("0.00"),
     in_flight_refund_amount: Decimal = Decimal("0.00"),
+    aftersales_status: str | None = None,
 ) -> OrderSummary:
+    resolved_aftersales = aftersales_status or _resolve_aftersales_status(
+        order,
+        refunded_amount=refunded_amount,
+        in_flight_refund_amount=in_flight_refund_amount,
+    )
     return OrderSummary(
         id=order.id,
         order_no=order.order_no,
         status=order.status,
         fulfillment_status=order.fulfillment_status,
+        aftersales_status=resolved_aftersales,
         exception_type=order.exception_type,
         exception_note=exception_advice_for(order.exception_type),
         paid_amount=order.paid_amount,
@@ -153,6 +192,8 @@ async def list_orders(session: AsyncSession, shop_id: int) -> list[OrderSummary]
                 ),
                 Decimal("0.00"),
             ).label("in_flight_refund_amount"),
+            func.max(case((Refund.status == "pending_approval", 1), else_=0)).label("has_pending"),
+            func.max(case((Refund.status == "failed", 1), else_=0)).label("has_failed"),
         )
         .where(Refund.shop_id == shop_id)
         .group_by(Refund.order_id)
@@ -165,22 +206,35 @@ async def list_orders(session: AsyncSession, shop_id: int) -> list[OrderSummary]
             lines.c.quantity,
             func.coalesce(refund_totals.c.refunded_amount, Decimal("0.00")),
             func.coalesce(refund_totals.c.in_flight_refund_amount, Decimal("0.00")),
+            func.coalesce(refund_totals.c.has_pending, 0),
+            func.coalesce(refund_totals.c.has_failed, 0),
         )
         .outerjoin(lines, lines.c.order_id == Order.id)
         .outerjoin(refund_totals, refund_totals.c.order_id == Order.id)
         .where(Order.shop_id == shop_id)
         .order_by(func.coalesce(Order.paid_at, Order.created_at).desc(), Order.id.desc())
     )
-    return [
-        summarize(
-            order,
-            sorted(codes or []),
-            quantity or 0,
-            refunded_amount=Decimal(refunded_amt or 0),
-            in_flight_refund_amount=Decimal(in_flight_amt or 0),
+    results: list[OrderSummary] = []
+    for order, codes, quantity, refunded_amt, in_flight_amt, has_pending, has_failed in await session.execute(query):
+        latest_status = "pending_approval" if has_pending else ("failed" if has_failed else None)
+        refunded_dec = Decimal(refunded_amt or 0)
+        in_flight_dec = Decimal(in_flight_amt or 0)
+        results.append(
+            summarize(
+                order,
+                sorted(codes or []),
+                quantity or 0,
+                refunded_amount=refunded_dec,
+                in_flight_refund_amount=in_flight_dec,
+                aftersales_status=_resolve_aftersales_status(
+                    order,
+                    refunded_amount=refunded_dec,
+                    in_flight_refund_amount=in_flight_dec,
+                    latest_refund_status=latest_status,
+                ),
+            )
         )
-        for order, codes, quantity, refunded_amt, in_flight_amt in await session.execute(query)
-    ]
+    return results
 
 
 async def get_order(session: AsyncSession, shop_id: int, order_id: int) -> OrderDetail | None:
@@ -212,13 +266,67 @@ async def get_order(session: AsyncSession, shop_id: int, order_id: int) -> Order
         ).all()
     )
     eligibility = compute_order_refund_eligibility(order, refunds)
+    latest_refund_status = refunds[0].status if refunds else None
     summary = summarize(
         order,
         sorted({item.sku_code for item in items}),
         sum(item.quantity for item in items),
         refunded_amount=eligibility.refunded_amount,
         in_flight_refund_amount=eligibility.in_flight_amount,
+        aftersales_status=_resolve_aftersales_status(
+            order,
+            refunded_amount=eligibility.refunded_amount,
+            in_flight_refund_amount=eligibility.in_flight_amount,
+            latest_refund_status=latest_refund_status,
+        ),
     )
+    events: list[OrderEventItem] = [
+        OrderEventItem(
+            title="订单已创建",
+            detail=f"沙箱订单 {order.order_no} 创建，履约状态：{order.fulfillment_status}",
+            status="done",
+            created_at=order.created_at,
+        )
+    ]
+    if order.paid_at is not None:
+        events.append(
+            OrderEventItem(
+                title="订单已支付",
+                detail=f"沙箱订单支付成功，实付 ¥{order.paid_amount:.2f}",
+                status="done",
+                created_at=order.paid_at,
+            )
+        )
+    if order.exception_type:
+        events.append(
+            OrderEventItem(
+                title="触发售后/履约异常",
+                detail=exception_advice_for(order.exception_type) or order.exception_type,
+                status="warning",
+                created_at=order.paid_at or order.created_at,
+            )
+        )
+    for item in reversed(refunds):
+        r_status: Literal["done", "active", "warning"] = (
+            "done"
+            if item.status == "succeeded"
+            else ("warning" if item.status in ("failed", "rejected") else "active")
+        )
+        if item.status == "succeeded":
+            r_title = f"退款已完成 · {item.refund_no}"
+        elif item.status == "pending_approval":
+            r_title = f"退款等待审批 · {item.refund_no}"
+        else:
+            r_title = f"退款处理 · {item.refund_no}（{item.status}）"
+        events.append(
+            OrderEventItem(
+                title=r_title,
+                detail=f"申请金额 ¥{item.amount:.2f} · {item.reason}",
+                status=r_status,
+                created_at=item.created_at,
+            )
+        )
+    events.sort(key=lambda ev: ev.created_at)
     return OrderDetail(
         **summary.model_dump(),
         items=items,
@@ -237,6 +345,7 @@ async def get_order(session: AsyncSession, shop_id: int, order_id: int) -> Order
             )
             for item in refunds
         ],
+        events=events,
     )
 
 

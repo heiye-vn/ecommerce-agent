@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models import (
     Inventory,
     InventoryMovement,
+    Notification,
     Order,
     OrderItem,
     Organization,
@@ -15,6 +16,8 @@ from app.models import (
     Sku,
     User,
 )
+from app.models.org import Role
+from app.services.notifications import notify_shop_roles
 from app.services.seed import DEMO_ORGANIZATION, DEMO_SHOP, DEMO_USERNAME
 from app.services.seed_catalog import DEMO_DATE, SKU_CODE
 
@@ -114,6 +117,29 @@ async def seed_stage4_sandbox(session: AsyncSession) -> dict[str, bool]:
             ),
         ])
         created["low_stock_sku"] = True
+        existing_low_sku = low_sku
+
+    if existing_low_sku is not None:
+        existing_inv_notif = await session.scalar(
+            select(Notification.id).where(
+                Notification.shop_id == demo_shop.id,
+                Notification.category == "inventory",
+                Notification.resource_type == "sku",
+                Notification.resource_id == existing_low_sku.id,
+            )
+        )
+        if existing_inv_notif is None:
+            await notify_shop_roles(
+                session,
+                organization_id=org.id,
+                shop_id=demo_shop.id,
+                roles=(Role.OPERATOR, Role.ADMIN),
+                category="inventory",
+                title=f"{LOW_STOCK_DEMO_SKU} 低库存",
+                content="硅胶杯盖 · 可售 18 件，低于预警线 30 件。",
+                resource_type="sku",
+                resource_id=existing_low_sku.id,
+            )
 
     sku1 = await session.scalar(
         select(Sku).where(Sku.shop_id == demo_shop.id, Sku.sku_code == SKU_CODE)

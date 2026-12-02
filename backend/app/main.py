@@ -22,6 +22,7 @@ from app.api.price_changes import router as price_changes_router
 from app.api.promotions import router as promotions_router
 from app.api.refunds import router as refunds_router
 from app.api.sandbox import router as sandbox_router
+from app.api.search import router as search_router
 from app.core.clock import BusinessClock
 from app.core.config import AppSettings
 from app.core.db import create_database_engine, create_session_factory
@@ -33,6 +34,7 @@ from app.core.telemetry import (
     log_json_event,
     reset_trace_id,
 )
+from app.mcp_server.server import create_mcp_asgi_dispatcher, create_mcp_server
 
 http_logger = logging.getLogger("commerce_agent.http")
 
@@ -47,9 +49,14 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         engine = create_database_engine(settings.database_url)
         application.state.database_engine = engine
         application.state.session_factory = create_session_factory(engine)
+    mcp_server = create_mcp_server(streamable_http_path="/")
+    application.state.mcp_subapp = mcp_server.streamable_http_app()
     try:
-        yield
+        async with mcp_server.session_manager.run():
+            yield
     finally:
+        if hasattr(application.state, "mcp_subapp"):
+            del application.state.mcp_subapp
         active_engine = getattr(application.state, "database_engine", None)
         if active_engine is not None:
             await active_engine.dispose()
@@ -110,3 +117,15 @@ app.include_router(agent_router)
 app.include_router(audit_router)
 app.include_router(permissions_router)
 app.include_router(sandbox_router)
+app.include_router(search_router)
+
+_mcp_dispatcher = create_mcp_asgi_dispatcher(
+    get_subapp=lambda app_obj: getattr(getattr(app_obj, "state", None), "mcp_subapp", None),
+    get_session_factory=lambda app_obj: getattr(
+        getattr(app_obj, "state", None), "session_factory", None
+    ),
+    get_settings=lambda app_obj: (
+        getattr(getattr(app_obj, "state", None), "settings", None) or AppSettings.load()
+    ),
+)
+app.mount("/mcp", _mcp_dispatcher)

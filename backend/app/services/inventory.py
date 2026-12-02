@@ -1,3 +1,4 @@
+from datetime import UTC, datetime, timedelta
 from typing import cast
 
 from sqlalchemy import and_, case, select
@@ -5,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import AppError
 from app.models import Inventory, InventoryMovement, Product, Sku, User
+from app.models.org import Role
 from app.schemas.inventory import (
     InventoryMovementCreateRequest,
     InventoryMovementItem,
@@ -15,6 +17,7 @@ from app.schemas.inventory import (
 )
 from app.services.audit import write_audit_log
 from app.services.idempotency import claim_idempotency, complete_idempotency
+from app.services.notifications import notify_shop_roles
 
 LOW_STOCK_THRESHOLD = 30
 
@@ -89,6 +92,7 @@ async def list_inventory_movements(
     *,
     sku_code: str | None = None,
     movement_type: InventoryMovementType | None = None,
+    days: int | None = None,
     limit: int = 50,
 ) -> list[InventoryMovementItem]:
     query = (
@@ -104,6 +108,9 @@ async def list_inventory_movements(
         query = query.where(Sku.sku_code == sku_code.upper())
     if movement_type:
         query = query.where(InventoryMovement.movement_type == movement_type)
+    if days is not None:
+        cutoff = datetime.now(UTC) - timedelta(days=days)
+        query = query.where(InventoryMovement.created_at >= cutoff)
 
     rows = (await session.execute(query)).all()
     return [
@@ -293,6 +300,18 @@ async def apply_inventory_movement(
 
     actor_name = await session.scalar(select(User.name).where(User.id == actor_id))
     effective_status = product.status if product.status != "active" else sku.status
+    if effective_status == "active" and after_available < LOW_STOCK_THRESHOLD:
+        await notify_shop_roles(
+            session,
+            organization_id=organization_id,
+            shop_id=shop_id,
+            roles=(Role.OPERATOR, Role.ADMIN),
+            category="inventory",
+            title=f"{sku.sku_code} 低库存",
+            content=f"{product.name} · 可售 {after_available} 件，低于预警线 {LOW_STOCK_THRESHOLD} 件。",
+            resource_type="sku",
+            resource_id=sku.id,
+        )
     snapshot = _to_snapshot(
         sku=sku,
         product_name=product.name,

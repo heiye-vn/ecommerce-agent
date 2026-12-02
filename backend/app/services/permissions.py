@@ -234,6 +234,7 @@ async def list_org_shops(
     items = [
         OrgShopOverviewItem(
             id=shop.id,
+            shop_code=f"SHOP-{shop.id:03d}",
             name=shop.name,
             platform=shop.platform,
             timezone=shop.timezone,
@@ -245,7 +246,9 @@ async def list_org_shops(
     ]
     return OrgShopListResponse(
         organization_id=organization_id,
+        organization_code=f"ORG-{organization_id:03d}",
         organization_name=org_name,
+        organization_status=org.status if org else "active",
         items=items,
     )
 
@@ -438,7 +441,7 @@ async def update_org_member(
         "scope_type": next_scope_type,
         "shop_ids": [sid for sid in next_shop_ids if sid is not None],
     }
-    await write_audit_log(
+    audit_entry = await write_audit_log(
         session,
         organization_id=org_admin.organization_id,
         shop_id=org_admin.default_shop_id,
@@ -457,9 +460,20 @@ async def update_org_member(
             select(Shop.id, Shop.name).where(Shop.organization_id == org_admin.organization_id)
         )
     ).all()
-    return await _load_member_item(
+    shop_names = {sid: sname for sid, sname in shop_rows}
+    updated_item = await _load_member_item(
         session,
         organization_id=org_admin.organization_id,
         user=user,
-        shop_names={sid: sname for sid, sname in shop_rows},
+        shop_names=shop_names,
     )
+    before_scope_str = (
+        "组织级·全部店铺"
+        if before_scope_type == "org"
+        else ("、".join(shop_names.get(sid, f"店铺 #{sid}") for sid in before_shop_ids) or "未授权店铺")
+    )
+    after_scope_str = updated_item.scope_summary
+    updated_item.last_audit_id = audit_entry.id
+    updated_item.last_change_before = f"{before_scope_str} · {ROLE_METADATA[before_role][0]}"
+    updated_item.last_change_after = f"{after_scope_str} · {ROLE_METADATA[next_role][0]}"
+    return updated_item

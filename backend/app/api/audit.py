@@ -1,10 +1,15 @@
 from datetime import date
-from typing import Annotated
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Path, Query
 
 from app.api.auth import AuthorizedShop, Database
-from app.schemas.audit import AgentTraceListResponse, AuditListResponse
+from app.schemas.audit import (
+    AgentTraceListResponse,
+    AuditListResponse,
+    FlatCallDetailResponse,
+    FlatCallListResponse,
+)
 from app.services import audit as audit_service
 
 router = APIRouter(prefix="/api/shops/{shop_id}", tags=["audit"])
@@ -49,4 +54,38 @@ async def get_shop_agent_traces(
         trace_id=trace_id,
         keyword=keyword,
         limit=limit,
+    )
+
+
+@router.get("/agent/calls")
+async def get_shop_flat_calls(
+    shop: AuthorizedShop,
+    session: Database,
+    call_type: Annotated[Literal["model", "tool"] | None, Query()] = None,
+    status: Annotated[str | None, Query(max_length=32)] = None,
+    trace_id: Annotated[str | None, Query(max_length=64)] = None,
+    keyword: Annotated[str | None, Query(max_length=120)] = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 80,
+) -> FlatCallListResponse:
+    return await audit_service.list_shop_flat_calls(
+        session,
+        shop_id=shop.id,
+        call_type=call_type,
+        status=status,
+        trace_id=trace_id,
+        keyword=keyword,
+        limit=limit,
+    )
+
+
+@router.get("/agent/calls/{call_id}")
+async def get_shop_flat_call_detail(
+    shop: AuthorizedShop,
+    session: Database,
+    call_id: Annotated[str, Path(min_length=3, max_length=64)],
+) -> FlatCallDetailResponse:
+    return await audit_service.get_shop_flat_call_detail(
+        session,
+        shop_id=shop.id,
+        call_id=call_id,
     )

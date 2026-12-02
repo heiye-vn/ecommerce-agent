@@ -77,6 +77,7 @@ class SkuTurnoverItem(BaseModel):
     category: str
     units_sold: int
     available_qty: int
+    avg_daily_available_qty: int = 0
     reserved_qty: int
     turnover_rate: Decimal
     low_stock: bool
@@ -100,6 +101,7 @@ class InventoryTurnoverResponse(BaseModel):
     end_date: date
     total_units_sold: int
     total_available_qty: int
+    total_avg_daily_available_qty: int = 0
     overall_turnover_rate: Decimal
     low_stock_count: int
     low_stock_threshold: int

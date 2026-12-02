@@ -1,5 +1,6 @@
 from datetime import date, datetime
 from decimal import Decimal
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -14,11 +15,19 @@ class OrderRefundBrief(BaseModel):
     created_at: datetime
 
 
+class OrderEventItem(BaseModel):
+    title: str
+    detail: str
+    status: Literal["done", "active", "warning"]
+    created_at: datetime
+
+
 class OrderSummary(BaseModel):
     id: int
     order_no: str
     status: str
     fulfillment_status: str = "pending_shipment"
+    aftersales_status: str = "none"
     exception_type: str | None = None
     exception_note: str | None = None
     paid_amount: Decimal
@@ -45,6 +54,7 @@ class OrderDetail(OrderSummary):
     can_refund: bool = False
     refund_block_reason: str | None = None
     refunds: list[OrderRefundBrief] = Field(default_factory=list)
+    events: list[OrderEventItem] = Field(default_factory=list)
 
 
 class SkuSales(BaseModel):

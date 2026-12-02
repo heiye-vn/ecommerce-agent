@@ -41,6 +41,7 @@ class Sku(Base):
     shop_id: Mapped[int]
     product_id: Mapped[int]
     sku_code: Mapped[str] = mapped_column(String(64))
+    spec: Mapped[str | None] = mapped_column(String(120))
     cost: Mapped[Decimal] = mapped_column(Numeric(12, 2))
     current_price: Mapped[Decimal] = mapped_column(Numeric(12, 2))
     status: Mapped[str] = mapped_column(String(20), server_default="active")

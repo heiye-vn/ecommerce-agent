@@ -14,7 +14,7 @@ from app.core.security import (
     read_access_token,
     verify_password,
 )
-from app.models import AuthSession, Membership, Organization, Role, Shop, User
+from app.models import Approval, AuthSession, Membership, Notification, Organization, Role, Shop, User
 from app.schemas.auth import LoginRequest, LoginResponse, OrgAdminContext, ShopAccess, UserInfo
 
 
@@ -48,7 +48,40 @@ async def accessible_shops(
             )
         if role not in shops[shop_key].roles:
             shops[shop_key].roles.append(role)
-    return list(shops.values())
+    shop_list = list(shops.values())
+    if shop_list:
+        shop_ids = [s.id for s in shop_list]
+        unread_rows = (
+            await session.execute(
+                select(Notification.shop_id, func.count(Notification.id))
+                .where(
+                    Notification.shop_id.in_(shop_ids),
+                    Notification.user_id == user_id,
+                    Notification.is_read.is_(False),
+                )
+                .group_by(Notification.shop_id)
+            )
+        ).all()
+        unread_map = {int(sid): int(cnt) for sid, cnt in unread_rows}
+        approver_shop_ids = [s.id for s in shop_list if Role.APPROVER in s.roles]
+        pending_map: dict[int, int] = {}
+        if approver_shop_ids:
+            pending_rows = (
+                await session.execute(
+                    select(Approval.shop_id, func.count(Approval.id))
+                    .where(
+                        Approval.shop_id.in_(approver_shop_ids),
+                        Approval.status == "pending",
+                        Approval.requester_id != user_id,
+                    )
+                    .group_by(Approval.shop_id)
+                )
+            ).all()
+            pending_map = {int(sid): int(cnt) for sid, cnt in pending_rows}
+        for s in shop_list:
+            s.unread_notifications = unread_map.get(s.id, 0)
+            s.pending_approvals = pending_map.get(s.id, 0)
+    return shop_list
 
 
 async def is_organization_admin(session: AsyncSession, user_id: int) -> bool:

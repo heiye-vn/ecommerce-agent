@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, Path, Query
 
 from app.api.auth import AuthorizedShop, Clock, Database, OperatorShop, reject_cross_origin
 from app.core.errors import AppError
-from app.schemas.jobs import JobDetail, JobRetryResponse, JobSummary, JobTab
+from app.schemas.jobs import JobDetail, JobNoteCreateRequest, JobRetryResponse, JobSummary, JobTab
 from app.services import jobs as job_service
 
 router = APIRouter(prefix="/api/shops/{shop_id}/jobs", tags=["jobs"])
@@ -50,4 +50,21 @@ async def retry_job(
     return JobRetryResponse(
         job=detail,
         message=f"已按原操作重新投递任务 {detail.job_no}，不会重复创建活动或审批单。",
+    )
+
+
+@router.post("/{job_id}/notes", dependencies=[Depends(reject_cross_origin)])
+async def add_job_note(
+    payload: JobNoteCreateRequest,
+    shop: OperatorShop,
+    session: Database,
+    job_id: Annotated[int, Path(gt=0, le=2_147_483_647)],
+) -> JobDetail:
+    return await job_service.add_job_manual_note(
+        session,
+        organization_id=shop.organization_id,
+        shop_id=shop.id,
+        job_id=job_id,
+        actor_id=shop.user_id,
+        note=payload.note,
     )

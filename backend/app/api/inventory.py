@@ -27,12 +27,14 @@ async def get_inventory_movements(
     session: Database,
     sku_code: Annotated[str | None, Query(min_length=1, max_length=64)] = None,
     movement_type: Annotated[InventoryMovementType | None, Query()] = None,
+    days: Annotated[int | None, Query(ge=1, le=365)] = None,
 ) -> list[InventoryMovementItem]:
     return await inventory_service.list_inventory_movements(
         session,
         shop.id,
         sku_code=sku_code,
         movement_type=movement_type,
+        days=days,
     )
 
 

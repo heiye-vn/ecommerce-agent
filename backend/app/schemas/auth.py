@@ -23,6 +23,8 @@ class ShopAccess(BaseModel):
     name: str
     timezone: str = "Asia/Shanghai"
     roles: list[Role]
+    unread_notifications: int = 0
+    pending_approvals: int = 0
 
 
 class LoginResponse(BaseModel):

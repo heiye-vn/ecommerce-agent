@@ -171,7 +171,7 @@ class Notification(Base):
         ),
         Index("ix_notifications_user_shop_read", "user_id", "shop_id", "is_read", "created_at"),
         CheckConstraint(
-            "category IN ('approval', 'promotion', 'job', 'refund', 'price_change')",
+            "category IN ('approval', 'promotion', 'job', 'refund', 'price_change', 'inventory')",
             name="ck_notifications_category",
         ),
     )
